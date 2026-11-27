@@ -1,11 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Duration;
+
+enum Message {
+    Progress(String),
+    Done(String),
+}
 
 #[derive(Clone)]
 struct DownloadRecord {
@@ -22,8 +28,8 @@ struct DownloadApp {
     downloading: bool,
     status: String,
     records: Vec<DownloadRecord>,
-    completion_tx: Sender<String>,
-    completion_rx: Receiver<String>,
+    completion_tx: Sender<Message>,
+    completion_rx: Receiver<Message>,
     screenshot_path: Option<PathBuf>,
     frame_count: u32,
     screenshot_requested: bool,
@@ -60,7 +66,7 @@ impl DownloadApp {
         }
     }
 
-    fn start_download(&mut self) {
+    fn start_download(&mut self, ctx: &egui::Context) {
         let url = self.url.trim().to_owned();
         if url.is_empty() {
             self.status = "Enter a video link first.".to_owned();
@@ -111,17 +117,24 @@ impl DownloadApp {
 
         let sender = self.completion_tx.clone();
         self.downloading = true;
-        self.status = "Preparing downloader… (first use may install yt-dlp)".to_owned();
+        self.status = "Starting download…".to_owned();
         self.records.insert(
             0,
             DownloadRecord {
                 title: url.clone(),
-                detail: "Preparing download".to_owned(),
+                detail: "Starting…".to_owned(),
             },
         );
+        let ctx = ctx.clone();
         thread::spawn(move || {
-            let result = run_downloader(&args);
-            let _ = sender.send(result);
+            let progress_sender = sender.clone();
+            let progress_ctx = ctx.clone();
+            let result = run_downloader(&args, &move |text| {
+                let _ = progress_sender.send(Message::Progress(text));
+                progress_ctx.request_repaint();
+            });
+            let _ = sender.send(Message::Done(result));
+            ctx.request_repaint();
         });
     }
 
@@ -289,7 +302,7 @@ impl DownloadApp {
                 )
                 .fill(egui::Color32::from_rgb(235, 69, 82));
                 if ui.add_enabled(!self.downloading, download).clicked() {
-                    self.start_download();
+                    self.start_download(ui.ctx());
                 }
                 ui.add_space(12.0);
                 ui.label(
@@ -421,11 +434,20 @@ impl DownloadApp {
 impl eframe::App for DownloadApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(message) = self.completion_rx.try_recv() {
-            self.downloading = false;
-            self.status = message.clone();
+            let text = match message {
+                Message::Progress(text) => text,
+                Message::Done(text) => {
+                    self.downloading = false;
+                    text
+                }
+            };
+            self.status = text.clone();
             if let Some(record) = self.records.first_mut() {
-                record.detail = message;
+                record.detail = text;
             }
+        }
+        if self.downloading {
+            ctx.request_repaint_after(Duration::from_millis(250));
         }
 
         if self.screenshot_path.is_some() {
@@ -451,6 +473,17 @@ impl eframe::App for DownloadApp {
                 egui::ScrollArea::vertical().show(ui, |ui| self.draw_content(ui));
             });
     }
+}
+
+fn new_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command
 }
 
 fn bundled_bin_dir() -> Option<PathBuf> {
@@ -481,150 +514,93 @@ fn add_bundled_environment(command: &mut Command, bin_dir: Option<&Path>) {
     }
 }
 
-fn deno_available(bin_dir: Option<&Path>) -> bool {
-    if let Some(dir) = bin_dir {
-        if bundled_tool(dir, "deno").is_some() { return true; }
-    }
-    let mut command = Command::new("deno");
-    add_bundled_environment(&mut command, bin_dir);
-    command.arg("--version").output().is_ok_and(|output| output.status.success())
-}
+fn run_downloader(args: &[String], progress: &dyn Fn(String)) -> String {
+    let Some(bin_dir) = bundled_bin_dir() else {
+        return "Could not find the bin folder. Create a 'bin' folder next to YTDownloader.exe (or in the project folder when using cargo run) and put yt-dlp.exe, ffmpeg.exe and deno.exe in it.".to_owned();
+    };
+    let Some(yt_dlp) = bundled_tool(&bin_dir, "yt-dlp") else {
+        return format!("yt-dlp.exe was not found in {}", bin_dir.display());
+    };
+    let ffmpeg = bundled_tool(&bin_dir, "ffmpeg");
+    let deno = bundled_tool(&bin_dir, "deno");
+    let is_youtube = args
+        .first()
+        .is_some_and(|url| url.contains("youtube.com") || url.contains("youtu.be"));
 
-fn configure_ytdlp_command(command: &mut Command, args: &[String], bin_dir: Option<&Path>) {
-    add_bundled_environment(command, bin_dir);
-    command.args(args);
-    if let Some(bin_dir) = bin_dir {
-        if bundled_tool(bin_dir, "ffmpeg").is_some() {
-            command.arg("--ffmpeg-location").arg(bin_dir);
-        }
-        if let Some(deno) = bundled_tool(bin_dir, "deno") {
-            command.arg("--js-runtimes").arg(format!("deno:{}", deno.display()));
-        } else {
-            // This activates Deno when it is installed elsewhere on PATH.
-            command.arg("--js-runtimes").arg("deno");
-        }
-    } else {
-        command.arg("--js-runtimes").arg("deno");
+    if is_youtube && deno.is_none() {
+        return format!("deno.exe was not found in {}", bin_dir.display());
     }
-}
-
-fn run_downloader(args: &[String]) -> String {
-    let is_audio = args.iter().any(|arg| arg == "-x");
-    let has_video_format = args.iter().any(|arg| arg == "-f");
-    let bin_dir = bundled_bin_dir();
-    let is_youtube = args.first().is_some_and(|url| url.contains("youtube.com") || url.contains("youtu.be"));
-    if is_youtube && !deno_available(bin_dir.as_deref()) {
-        return "YouTube now requires a JavaScript runtime for extraction. Add deno.exe to the app's bin folder (next to YTDownloader.exe), or install Deno and add it to PATH, then restart YTDownloader.".to_owned();
-    }
-    let ffmpeg_bundled = bin_dir.as_deref().and_then(|dir| bundled_tool(dir, "ffmpeg")).is_some();
-    let ffmpeg_on_path = Command::new("ffmpeg").arg("-version").output().is_ok_and(|o| o.status.success());
-    let ffmpeg_available = ffmpeg_bundled || ffmpeg_on_path;
-
-    if is_audio && !ffmpeg_available {
-        return "MP3 conversion requires FFmpeg. Put ffmpeg.exe in the app's bin folder (next to YTDownloader.exe), or install FFmpeg and add it to PATH.".to_owned();
+    if ffmpeg.is_none() {
+        return format!("ffmpeg.exe was not found in {}", bin_dir.display());
     }
 
-    let use_muxed_fallback = has_video_format && !ffmpeg_available;
-    let mut effective_args = args.to_vec();
-    if use_muxed_fallback {
-        if let Some(format_index) = effective_args.iter().position(|arg| arg == "-f") {
-            let quality = effective_args.get(format_index + 1).cloned().unwrap_or_default();
-            let height_limit = if quality.contains("height<=1080") { "[height<=1080]" }
-                else if quality.contains("height<=720") { "[height<=720]" } else { "" };
-            effective_args[format_index + 1] = format!("best[ext=mp4][vcodec!=none][acodec!=none]{height_limit}");
-        }
-        if let Some(merge_index) = effective_args.iter().position(|arg| arg == "--merge-output-format") {
-            if merge_index + 1 < effective_args.len() { effective_args.drain(merge_index..=merge_index + 1); }
-        }
+    let mut command = new_command(yt_dlp);
+    add_bundled_environment(&mut command, Some(bin_dir.as_path()));
+    command
+        .args(args)
+        .arg("--newline")
+        .arg("--ffmpeg-location")
+        .arg(&bin_dir);
+    if let Some(deno) = deno {
+        command.arg("--js-runtimes").arg(format!("deno:{}", deno.display()));
     }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
-    if let Some(bin_dir) = bin_dir.as_deref() {
-        if let Some(yt_dlp) = bundled_tool(bin_dir, "yt-dlp") {
-            let mut command = Command::new(yt_dlp);
-            configure_ytdlp_command(&mut command, &effective_args, Some(bin_dir));
-            return match command.output() {
-                Ok(output) => download_result_with_fallback(output, "bundled yt-dlp", use_muxed_fallback),
-                Err(error) => format!("Could not start bundled yt-dlp: {error}"),
-            };
-        }
-    }
-
-    let mut command = Command::new("yt-dlp");
-    configure_ytdlp_command(&mut command, &effective_args, bin_dir.as_deref());
-    match command.output() {
-        Ok(output) => return download_result_with_fallback(output, "yt-dlp", use_muxed_fallback),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+    progress("Starting yt-dlp…".to_owned());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
         Err(error) => return format!("Could not start yt-dlp: {error}"),
-    }
+    };
 
-    let mut python_without_module = Vec::new();
-    for interpreter in ["py", "python", "python3"] {
-        let mut check = Command::new(interpreter);
-        add_bundled_environment(&mut check, bin_dir.as_deref());
-        match check.args(["-c", "import yt_dlp"]).output() {
-            Ok(output) if output.status.success() => {
-                return run_python_downloader(interpreter, &effective_args, use_muxed_fallback, bin_dir.as_deref());
+    // Collect stderr on its own thread so the pipe never fills up and blocks yt-dlp.
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stderr.read_to_end(&mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    });
+
+    let mut last_output = String::new();
+    if let Some(stdout) = child.stdout.take() {
+        for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+            let line = String::from_utf8_lossy(&line).trim().to_owned();
+            if line.is_empty() {
+                continue;
             }
-            Ok(_) => python_without_module.push(interpreter),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return format!("Could not check Python downloader support: {error}"),
+            if line.starts_with("[download]")
+                || line.starts_with("[Merger]")
+                || line.starts_with("[ExtractAudio]")
+                || line.starts_with("[youtube]")
+                || line.starts_with("[info]")
+            {
+                progress(line.chars().take(120).collect());
+            }
+            last_output = line;
         }
     }
 
-    let Some(interpreter) = python_without_module.first() else {
-        return "YTDownloader could not find yt-dlp or Python. Place yt-dlp.exe in the app's bin folder, or install Python 3.".to_owned();
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(error) => return format!("yt-dlp stopped unexpectedly: {error}"),
     };
-    let mut installation = Command::new(interpreter);
-    add_bundled_environment(&mut installation, bin_dir.as_deref());
-    match installation.args(["-m", "pip", "install", "--user", "--upgrade", "yt-dlp"]).output() {
-        Ok(output) if output.status.success() => run_python_downloader(interpreter, &effective_args, use_muxed_fallback, bin_dir.as_deref()),
-        Ok(output) => format_process_error("Could not install yt-dlp automatically", &output),
-        Err(error) => format!("Could not start Python's package installer: {error}"),
-    }
-}
+    let stderr_text = stderr_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
 
-fn run_python_downloader(interpreter: &str, args: &[String], use_muxed_fallback: bool, bin_dir: Option<&Path>) -> String {
-    let mut command = Command::new(interpreter);
-    add_bundled_environment(&mut command, bin_dir);
-    command.args(["-m", "yt_dlp"]).args(args);
-    if let Some(dir) = bin_dir {
-        if bundled_tool(dir, "ffmpeg").is_some() { command.arg("--ffmpeg-location").arg(dir); }
-        if let Some(deno) = bundled_tool(dir, "deno") {
-            command.arg("--js-runtimes").arg(format!("deno:{}", deno.display()));
-        } else { command.arg("--js-runtimes").arg("deno"); }
-    } else { command.arg("--js-runtimes").arg("deno"); }
-    match command.output() {
-        Ok(output) => download_result_with_fallback(output, "yt-dlp", use_muxed_fallback),
-        Err(error) => format!("Could not run yt-dlp with Python: {error}"),
-    }
-}
-
-fn download_result_with_fallback(
-    output: std::process::Output,
-    program: &str,
-    use_muxed_fallback: bool,
-) -> String {
-    if output.status.success() {
-        if use_muxed_fallback {
-            "Download finished as one MP4 containing audio and video. Install FFmpeg for higher-quality downloads.".to_owned()
-        } else {
-            "Download finished successfully.".to_owned()
-        }
+    if status.success() {
+        "Download finished successfully.".to_owned()
     } else {
-        format_process_error(
-            &format!("{program} stopped with {}", output.status),
-            &output,
-        )
+        let detail = if stderr_text.trim().is_empty() { last_output } else { stderr_text };
+        format_process_error(&format!("yt-dlp stopped with {status}"), &detail)
     }
 }
 
-fn format_process_error(prefix: &str, output: &std::process::Output) -> String {
-    let detail = if output.stderr.is_empty() {
-        String::from_utf8_lossy(&output.stdout)
-    } else {
-        String::from_utf8_lossy(&output.stderr)
-    };
-    let detail = detail
+fn format_process_error(prefix: &str, text: &str) -> String {
+    let detail = text
         .lines()
         .filter(|line| !line.trim().is_empty())
         .rev()
