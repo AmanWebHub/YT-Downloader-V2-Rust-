@@ -1,4 +1,5 @@
 use crate::app::DownloadApp;
+use crate::local_server;
 use crate::theme;
 use eframe::egui;
 
@@ -33,5 +34,18 @@ pub fn show(app: &mut DownloadApp, ui: &mut egui::Ui) {
                 .size(11.0)
                 .color(theme::TEXT_DIM),
         );
+        let (text, color) = if app.extension_listening {
+            (
+                format!("Browser extension ready on 127.0.0.1:{}", local_server::PORT),
+                theme::TEXT_DIM,
+            )
+        } else {
+            (
+                "Browser extension unavailable. Is another YTDownloader already running?"
+                    .to_owned(),
+                theme::WARN,
+            )
+        };
+        ui.label(egui::RichText::new(text).size(11.0).color(color));
     });
 }

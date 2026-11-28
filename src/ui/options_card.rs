@@ -44,9 +44,16 @@ pub fn show(app: &mut DownloadApp, ui: &mut egui::Ui) {
                     }
                 });
         });
+        if app.cookies == CookieBrowser::File {
+            ui.add_sized(
+                [ui.available_width(), 36.0],
+                egui::TextEdit::singleline(&mut app.cookies_file)
+                    .hint_text(r"C:\path\to\cookies.txt"),
+            );
+        }
         ui.label(
             egui::RichText::new(
-                "Only needed when YouTube asks you to confirm you're not a bot. Firefox is the most reliable; close Chrome/Edge first.",
+                "Only needed when YouTube asks you to confirm you're not a bot. Newer Chrome/Edge often can't be read; Firefox or an exported cookies.txt works.",
             )
             .size(11.0)
             .color(theme::TEXT_DIM),
@@ -56,6 +63,11 @@ pub fn show(app: &mut DownloadApp, ui: &mut egui::Ui) {
         ui.checkbox(
             &mut app.playlist,
             "Download the full playlist when the link contains one",
+        );
+
+        ui.checkbox(
+            &mut app.auto_start_from_browser,
+            "Start automatically when a link arrives from the browser extension",
         );
 
         ui.add_space(6.0);

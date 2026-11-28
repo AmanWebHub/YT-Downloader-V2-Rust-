@@ -61,15 +61,17 @@ pub enum CookieBrowser {
     Chrome,
     Edge,
     Brave,
+    File,
 }
 
 impl CookieBrowser {
-    pub const ALL: [CookieBrowser; 5] = [
+    pub const ALL: [CookieBrowser; 6] = [
         CookieBrowser::Off,
         CookieBrowser::Firefox,
         CookieBrowser::Chrome,
         CookieBrowser::Edge,
         CookieBrowser::Brave,
+        CookieBrowser::File,
     ];
 
     pub fn label(self) -> &'static str {
@@ -79,13 +81,14 @@ impl CookieBrowser {
             Self::Chrome => "Chrome",
             Self::Edge => "Edge",
             Self::Brave => "Brave",
+            Self::File => "Cookies file",
         }
     }
 
     /// The name yt-dlp expects after `--cookies-from-browser`.
     fn arg(self) -> Option<&'static str> {
         match self {
-            Self::Off => None,
+            Self::Off | Self::File => None,
             Self::Firefox => Some("firefox"),
             Self::Chrome => Some("chrome"),
             Self::Edge => Some("edge"),
@@ -100,6 +103,7 @@ pub struct Request {
     pub format: DownloadFormat,
     pub quality: Quality,
     pub cookies: CookieBrowser,
+    pub cookies_file: String,
     pub output_folder: String,
 }
 
@@ -137,7 +141,12 @@ fn build_args(request: &Request) -> Vec<String> {
             );
         }
     }
-    if let Some(browser) = request.cookies.arg() {
+    if request.cookies == CookieBrowser::File {
+        let path = request.cookies_file.trim().trim_matches('"');
+        if !path.is_empty() {
+            args.extend(["--cookies".to_owned(), path.to_owned()]);
+        }
+    } else if let Some(browser) = request.cookies.arg() {
         args.extend(["--cookies-from-browser".to_owned(), browser.to_owned()]);
     }
     args.extend([
@@ -262,9 +271,11 @@ fn run(args: &[String], report: &dyn Fn(Message)) -> Message {
         } else {
             stderr_text
         };
-        let uses_cookies = args.iter().any(|arg| arg == "--cookies-from-browser");
+        let uses_cookies = args
+            .iter()
+            .any(|arg| arg == "--cookies-from-browser" || arg == "--cookies");
         if detail.contains("not a bot") && !uses_cookies {
-            return fail("YouTube wants proof you're not a bot. Pick a browser under Cookies (Firefox works best), then try again.");
+            return fail("YouTube wants proof you're not a bot. Under Cookies, pick a browser (Firefox works best) or a Cookies file, then try again.");
         }
         let mut message =
             format_process_error(&format!("yt-dlp stopped with {status}"), &detail);

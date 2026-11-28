@@ -2,6 +2,7 @@
 
 mod app;
 mod downloader;
+mod local_server;
 mod screenshot;
 mod theme;
 mod ui;
@@ -41,7 +42,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |creation_context| {
             theme::apply(&creation_context.egui_ctx);
-            Ok(Box::new(DownloadApp::new(screenshot_path)))
+            Ok(Box::new(DownloadApp::new(&creation_context.egui_ctx, screenshot_path)))
         }),
     )
 }

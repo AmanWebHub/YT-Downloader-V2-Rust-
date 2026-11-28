@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>YTDownloader</title>
+  <style>
+    :root { color-scheme: dark; }
+    body { margin: 0; width: 320px; background: #0f131b; color: #f5f7fc;
+           font: 14px/1.4 "Segoe UI", system-ui, sans-serif; }
+    main { padding: 16px; }
+    h1 { margin: 0 0 12px; font-size: 16px; display: flex; align-items: center; gap: 8px; }
+    h1 span { color: #eb4552; }
+    .status { display: flex; align-items: center; gap: 8px; font-size: 12px; color: #9aa4b6; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #f5bd57; }
+    .dot.ok { background: #70dcae; }
+    .dot.bad { background: #ff7878; }
+    .page { margin: 12px 0; padding: 10px 12px; background: #19202b; border: 1px solid #272f3e;
+            border-radius: 10px; font-size: 12px; color: #d9e0eb; overflow: hidden;
+            text-overflow: ellipsis; white-space: nowrap; }
+    button { width: 100%; padding: 11px; border: 0; border-radius: 10px; background: #eb4552;
+             color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+    button:disabled { background: #2e3849; color: #7d8ba0; cursor: default; }
+    #message { margin-top: 10px; min-height: 18px; font-size: 12px; color: #9aa4b6; }
+    #message.error { color: #ff7878; }
+    #message.success { color: #70dcae; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1><span>◉</span> YTDownloader</h1>
+    <div class="status"><span id="dot" class="dot"></span><span id="status">Checking the app…</span></div>
+    <div class="page" id="page">Looking at this tab…</div>
+    <button id="send" disabled>Download this video</button>
+    <div id="message"></div>
+  </main>
+  <script src="app.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

@@ -10,6 +10,7 @@
 *.log
 *.dmp
 /bin/
+/zip-files/
 
 # Local environment and secrets
 .env

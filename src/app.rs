@@ -1,10 +1,11 @@
 //! Application state and the eframe update loop. Drawing lives in `ui/`, yt-dlp work in `downloader`.
 
 use crate::downloader::{self, CookieBrowser, DownloadFormat, Message, Quality, Request};
+use crate::local_server;
 use crate::screenshot::ScreenshotMode;
 use crate::ui;
 use eframe::egui;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
@@ -34,7 +35,10 @@ pub struct DownloadApp {
     pub format: DownloadFormat,
     pub quality: Quality,
     pub cookies: CookieBrowser,
+    pub cookies_file: String,
     pub playlist: bool,
+    pub auto_start_from_browser: bool,
+    pub extension_listening: bool,
     pub downloading: bool,
     pub status: String,
     pub tone: Tone,
@@ -42,12 +46,17 @@ pub struct DownloadApp {
     pub records: Vec<DownloadRecord>,
     sender: Sender<Message>,
     receiver: Receiver<Message>,
+    incoming: Receiver<String>,
     screenshot: Option<ScreenshotMode>,
 }
 
 impl DownloadApp {
-    pub fn new(screenshot_path: Option<PathBuf>) -> Self {
+    pub fn new(ctx: &egui::Context, screenshot_path: Option<PathBuf>) -> Self {
         let (sender, receiver) = mpsc::channel();
+        let (link_sender, incoming) = mpsc::channel();
+        // Don't open the extension port in screenshot mode.
+        let extension_listening =
+            screenshot_path.is_none() && local_server::start(link_sender, ctx.clone()).is_ok();
         let downloads = std::env::var_os("USERPROFILE")
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
@@ -59,7 +68,10 @@ impl DownloadApp {
             format: DownloadFormat::Video,
             quality: Quality::Best,
             cookies: CookieBrowser::Off,
+            cookies_file: String::new(),
             playlist: false,
+            auto_start_from_browser: true,
+            extension_listening,
             downloading: false,
             status: "Paste a video link to get started.".to_owned(),
             tone: Tone::Info,
@@ -67,6 +79,7 @@ impl DownloadApp {
             records: Vec::new(),
             sender,
             receiver,
+            incoming,
             screenshot: screenshot_path.map(ScreenshotMode::new),
         }
     }
@@ -86,6 +99,16 @@ impl DownloadApp {
             self.set_status(Tone::Error, "That link should start with http:// or https://.");
             return;
         }
+        if self.cookies == CookieBrowser::File {
+            let path = self.cookies_file.trim().trim_matches('"');
+            if !Path::new(path).is_file() {
+                self.set_status(
+                    Tone::Error,
+                    "Cookies file not found. Paste the full path to your cookies.txt.",
+                );
+                return;
+            }
+        }
         if self.downloading {
             return;
         }
@@ -96,6 +119,7 @@ impl DownloadApp {
             format: self.format,
             quality: self.quality,
             cookies: self.cookies,
+            cookies_file: self.cookies_file.clone(),
             output_folder: self.output_folder.clone(),
         };
 
@@ -113,7 +137,7 @@ impl DownloadApp {
         downloader::spawn(request, self.sender.clone(), ctx.clone());
     }
 
-    fn poll_messages(&mut self) {
+    fn poll_messages(&mut self, ctx: &egui::Context) {
         while let Ok(message) = self.receiver.try_recv() {
             match message {
                 Message::Progress { text, fraction } => {
@@ -136,12 +160,27 @@ impl DownloadApp {
                 }
             }
         }
+
+        // Links sent by the browser extension.
+        while let Ok(link) = self.incoming.try_recv() {
+            self.url = link;
+            if self.auto_start_from_browser && !self.downloading {
+                self.start_download(ctx);
+            } else if self.downloading {
+                self.set_status(
+                    Tone::Info,
+                    "Link received from the browser. Press Download when the current one finishes.",
+                );
+            } else {
+                self.set_status(Tone::Info, "Link received from the browser. Press Download to start.");
+            }
+        }
     }
 }
 
 impl eframe::App for DownloadApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_messages();
+        self.poll_messages(ctx);
 
         if self.downloading {
             ctx.request_repaint_after(Duration::from_millis(50));

@@ -1,0 +1,14 @@
+YTDownloader browser extension (Chrome, Edge, Brave)
+
+Install while developing:
+1. Open chrome://extensions (or edge://extensions)
+2. Turn on Developer mode
+3. Click "Load unpacked" and choose this "extension" folder
+
+The YTDownloader app must be running. The extension only talks to
+http://127.0.0.1:47653 on your own computer.
+
+The "key" in manifest.json keeps the extension ID fixed
+(aeafojgppecfanlbjiokfeecekcmddfb). The app only accepts requests from that ID.
+If you ever publish to the Chrome Web Store, add the store's ID to
+ALLOWED_ORIGINS in src/local_server.rs.
