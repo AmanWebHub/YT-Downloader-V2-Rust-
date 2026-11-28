@@ -8,3 +8,5 @@ eframe = { version = "0.31", default-features = false, features = ["default_font
 arboard = "3"
 image = { version = "0.25", default-features = false, features = ["png"] }
 tiny_http = "0.12"
+tray-icon = "0.19"
+raw-window-handle = "0.6"

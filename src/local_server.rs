@@ -21,17 +21,26 @@ const ALLOWED_ORIGINS: [&str; 1] = ["chrome-extension://aeafojgppecfanlbjiokfeec
 const ALLOWED_HOSTS: [&str; 2] = ["youtube.com", "youtu.be"];
 
 /// Starts listening on a background thread. Accepted links arrive through `sender`.
-pub fn start(sender: Sender<String>, ctx: egui::Context) -> Result<(), String> {
+pub fn start(
+    sender: Sender<String>,
+    ctx: egui::Context,
+    on_link: impl Fn() + Send + 'static,
+) -> Result<(), String> {
     let server = Server::http(("127.0.0.1", PORT)).map_err(|error| error.to_string())?;
     thread::spawn(move || {
         for request in server.incoming_requests() {
-            handle(request, &sender, &ctx);
+            handle(request, &sender, &ctx, &on_link);
         }
     });
     Ok(())
 }
 
-fn handle(mut request: Request, sender: &Sender<String>, ctx: &egui::Context) {
+fn handle(
+    mut request: Request,
+    sender: &Sender<String>,
+    ctx: &egui::Context,
+    on_link: &dyn Fn(),
+) {
     let host_ok = header_value(&request, "Host").is_some_and(|host| {
         host == format!("127.0.0.1:{PORT}") || host == format!("localhost:{PORT}")
     });
@@ -70,6 +79,7 @@ fn handle(mut request: Request, sender: &Sender<String>, ctx: &egui::Context) {
                 return;
             }
             let _ = sender.send(link.to_owned());
+            on_link(); // e.g. bring the window back from the tray
             ctx.request_repaint();
             respond(request, 200, r#"{"ok":true}"#, origin);
         }

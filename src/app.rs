@@ -3,6 +3,7 @@
 use crate::downloader::{self, CookieBrowser, DownloadFormat, Message, Quality, Request};
 use crate::local_server;
 use crate::screenshot::ScreenshotMode;
+use crate::tray::{self, Tray};
 use crate::ui;
 use eframe::egui;
 use std::path::{Path, PathBuf};
@@ -48,15 +49,24 @@ pub struct DownloadApp {
     receiver: Receiver<Message>,
     incoming: Receiver<String>,
     screenshot: Option<ScreenshotMode>,
+    tray: Option<Tray>,
+    rehide_after_download: bool,
 }
 
 impl DownloadApp {
-    pub fn new(ctx: &egui::Context, screenshot_path: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, screenshot_path: Option<PathBuf>) -> Self {
         let (sender, receiver) = mpsc::channel();
         let (link_sender, incoming) = mpsc::channel();
-        // Don't open the extension port in screenshot mode.
-        let extension_listening =
-            screenshot_path.is_none() && local_server::start(link_sender, ctx.clone()).is_ok();
+        // No tray and no extension port in screenshot mode.
+        let tray = if screenshot_path.is_none() { tray::create(cc) } else { None };
+        let tray_state = tray.as_ref().map(|tray| tray.state.clone());
+        let extension_listening = screenshot_path.is_none()
+            && local_server::start(link_sender, cc.egui_ctx.clone(), move || {
+                if let Some(state) = &tray_state {
+                    state.wake_if_hidden();
+                }
+            })
+            .is_ok();
         let downloads = std::env::var_os("USERPROFILE")
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
@@ -81,7 +91,17 @@ impl DownloadApp {
             receiver,
             incoming,
             screenshot: screenshot_path.map(ScreenshotMode::new),
+            tray,
+            rehide_after_download: false,
         }
+    }
+
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        if let Some(tray) = &self.tray {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            tray.state.mark_hidden();
+        }
+        self.rehide_after_download = false;
     }
 
     fn set_status(&mut self, tone: Tone, text: impl Into<String>) {
@@ -157,6 +177,9 @@ impl DownloadApp {
                         record.state = if ok { RecordState::Done } else { RecordState::Failed };
                     }
                     self.set_status(if ok { Tone::Success } else { Tone::Error }, text);
+                    if self.rehide_after_download {
+                        self.hide_to_tray(ctx);
+                    }
                 }
             }
         }
@@ -180,6 +203,23 @@ impl DownloadApp {
 
 impl eframe::App for DownloadApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let tray_state = self.tray.as_ref().map(|tray| tray.state.clone());
+        if let Some(state) = &tray_state {
+            // The window came back (minimised) because a browser link arrived: hide it
+            // again once that download is finished, unless the user opens it meanwhile.
+            if state.take_woke() {
+                self.rehide_after_download = true;
+            }
+            if ctx.input(|input| input.viewport().focused == Some(true)) {
+                self.rehide_after_download = false;
+            }
+            // The close button hides the window to the tray; "Quit" in the tray menu exits.
+            if ctx.input(|input| input.viewport().close_requested()) && !state.is_quitting() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hide_to_tray(ctx);
+            }
+        }
+
         self.poll_messages(ctx);
 
         if self.downloading {

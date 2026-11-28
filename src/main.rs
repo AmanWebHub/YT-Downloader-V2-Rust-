@@ -2,9 +2,11 @@
 
 mod app;
 mod downloader;
+mod icon;
 mod local_server;
 mod screenshot;
 mod theme;
+mod tray;
 mod ui;
 
 use app::DownloadApp;
@@ -22,7 +24,12 @@ fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([760.0, 790.0])
         .with_min_inner_size([580.0, 620.0])
-        .with_title("YTDownloader");
+        .with_title("YTDownloader")
+        .with_icon(egui::IconData {
+            rgba: icon::rgba(64),
+            width: 64,
+            height: 64,
+        });
 
     if screenshot_path.is_some() {
         viewport = viewport.with_active(false);
@@ -42,7 +49,7 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |creation_context| {
             theme::apply(&creation_context.egui_ctx);
-            Ok(Box::new(DownloadApp::new(&creation_context.egui_ctx, screenshot_path)))
+            Ok(Box::new(DownloadApp::new(creation_context, screenshot_path)))
         }),
     )
 }
