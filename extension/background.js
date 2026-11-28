@@ -16,7 +16,7 @@ async function flashBadge(text, color) {
 
 chrome.contextMenus.onClicked.addListener(async (info) => {
   const link = info.linkUrl || info.pageUrl;
-  if (!isYouTubeUrl(link)) {
+  if (!isSupportedUrl(link)) {
     await flashBadge("!", "#d93025");
     return;
   }

@@ -39,6 +39,7 @@ pub struct DownloadApp {
     pub cookies_file: String,
     pub playlist: bool,
     pub auto_start_from_browser: bool,
+    pub keep_in_tray: bool,
     pub extension_listening: bool,
     pub downloading: bool,
     pub status: String,
@@ -60,12 +61,25 @@ impl DownloadApp {
         // No tray and no extension port in screenshot mode.
         let tray = if screenshot_path.is_none() { tray::create(cc) } else { None };
         let tray_state = tray.as_ref().map(|tray| tray.state.clone());
+        let focus_state = tray_state.clone();
+        let focus_ctx = cc.egui_ctx.clone();
         let extension_listening = screenshot_path.is_none()
-            && local_server::start(link_sender, cc.egui_ctx.clone(), move || {
-                if let Some(state) = &tray_state {
-                    state.wake_if_hidden();
-                }
-            })
+            && local_server::start(
+                link_sender,
+                cc.egui_ctx.clone(),
+                move || {
+                    if let Some(state) = &tray_state {
+                        state.wake_if_hidden();
+                    }
+                },
+                move || match &focus_state {
+                    Some(state) => state.open(&focus_ctx),
+                    None => {
+                        focus_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        focus_ctx.request_repaint();
+                    }
+                },
+            )
             .is_ok();
         let downloads = std::env::var_os("USERPROFILE")
             .map(PathBuf::from)
@@ -81,6 +95,7 @@ impl DownloadApp {
             cookies_file: String::new(),
             playlist: false,
             auto_start_from_browser: true,
+            keep_in_tray: true,
             extension_listening,
             downloading: false,
             status: "Paste a video link to get started.".to_owned(),
@@ -94,6 +109,18 @@ impl DownloadApp {
             tray,
             rehide_after_download: false,
         }
+    }
+
+    pub fn tray_available(&self) -> bool {
+        self.tray.is_some()
+    }
+
+    /// Really exit (the close button may only hide the window to the tray).
+    pub fn quit(&mut self, ctx: &egui::Context) {
+        if let Some(tray) = &self.tray {
+            tray.state.begin_quit();
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     fn hide_to_tray(&mut self, ctx: &egui::Context) {
@@ -213,8 +240,14 @@ impl eframe::App for DownloadApp {
             if ctx.input(|input| input.viewport().focused == Some(true)) {
                 self.rehide_after_download = false;
             }
-            // The close button hides the window to the tray; "Quit" in the tray menu exits.
-            if ctx.input(|input| input.viewport().close_requested()) && !state.is_quitting() {
+            if state.is_quitting() {
+                // Keep asking until the window has really closed.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                ctx.request_repaint();
+            } else if self.keep_in_tray
+                && ctx.input(|input| input.viewport().close_requested())
+            {
+                // The close button hides the window to the tray; Quit exits for real.
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.hide_to_tray(ctx);
             }

@@ -10,5 +10,8 @@ http://127.0.0.1:47653 on your own computer.
 
 The "key" in manifest.json keeps the extension ID fixed
 (aeafojgppecfanlbjiokfeecekcmddfb). The app only accepts requests from that ID.
+To add a site, put its domain in SUPPORTED_SITES (extension/app.js) and ALLOWED_HOSTS
+(src/local_server.rs). The site must also be supported by yt-dlp.
+
 If you ever publish to the Chrome Web Store, add the store's ID to
 ALLOWED_ORIGINS in src/local_server.rs.

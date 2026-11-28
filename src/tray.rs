@@ -78,14 +78,24 @@ impl TrayState {
         self.woke.swap(false, Ordering::SeqCst)
     }
 
-    fn open(&self, ctx: &egui::Context) {
+    pub fn open(&self, ctx: &egui::Context) {
         self.hidden.store(false, Ordering::SeqCst);
         win::restore(self.hwnd);
         ctx.request_repaint();
     }
 
+    /// Marks the app as really quitting, so the close button stops hiding it to the tray.
+    pub fn begin_quit(&self) {
+        self.quitting.store(true, Ordering::SeqCst);
+    }
+
     fn quit(&self, ctx: &egui::Context) {
         self.quitting.store(true, Ordering::SeqCst);
+        // Safety net: if the window cannot shut down cleanly, exit anyway after a moment.
+        std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            std::process::exit(0);
+        });
         self.hidden.store(false, Ordering::SeqCst);
         win::restore(self.hwnd);
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);

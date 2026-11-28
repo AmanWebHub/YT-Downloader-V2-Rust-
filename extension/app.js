@@ -2,13 +2,41 @@
 // Talks to the YTDownloader desktop app on this computer only (127.0.0.1).
 const APP_URL = "http://127.0.0.1:47653";
 
-function isYouTubeUrl(value) {
+const SUPPORTED_SITES = [
+  "youtube.com",
+  "youtu.be",
+  "facebook.com",
+  "fb.watch",
+  "instagram.com",
+  "tiktok.com",
+  "x.com",
+  "twitter.com",
+  "vimeo.com",
+  "dailymotion.com",
+  "reddit.com",
+  "redd.it",
+  "twitch.tv",
+  "soundcloud.com",
+  "bandcamp.com",
+  "streamable.com",
+  "rumble.com",
+  "bilibili.com",
+  "pinterest.com",
+  "tumblr.com",
+  "vk.com",
+  "kick.com",
+  "imgur.com",
+  "bsky.app",
+];
+
+// True for https links on a supported site (www., m., etc. subdomains included).
+function isSupportedUrl(value) {
   try {
     const url = new URL(value);
     const host = url.hostname.toLowerCase();
     return (
       url.protocol === "https:" &&
-      (host === "youtu.be" || host === "youtube.com" || host.endsWith(".youtube.com"))
+      SUPPORTED_SITES.some((site) => host === site || host.endsWith("." + site))
     );
   } catch {
     return false;

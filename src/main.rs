@@ -1,4 +1,5 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// A GUI app: never open a console window (also in debug builds started by double-click).
+#![windows_subsystem = "windows"]
 
 mod app;
 mod downloader;
@@ -20,6 +21,11 @@ fn main() -> eframe::Result<()> {
         .collect::<Vec<_>>()
         .windows(2)
         .find_map(|args| (args[0] == "--screenshot").then(|| PathBuf::from(&args[1])));
+
+    // Already running (for example hidden in the tray)? Bring that window forward and exit.
+    if screenshot_path.is_none() && local_server::focus_running_instance() {
+        return Ok(());
+    }
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([760.0, 790.0])

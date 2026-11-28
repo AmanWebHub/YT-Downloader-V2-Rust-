@@ -2,7 +2,7 @@ use crate::app::DownloadApp;
 use crate::theme;
 use eframe::egui;
 
-pub fn show(app: &DownloadApp, ui: &mut egui::Ui) {
+pub fn show(app: &mut DownloadApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("◉").size(23.0).color(theme::ACCENT));
         ui.label(
@@ -25,6 +25,14 @@ pub fn show(app: &DownloadApp, ui: &mut egui::Ui) {
             };
             ui.label(egui::RichText::new(text).size(10.0).strong().color(color));
             ui.label(egui::RichText::new("●").color(color));
+            ui.add_space(12.0);
+            let quit = egui::Button::new(
+                egui::RichText::new("Quit").size(11.0).color(theme::TEXT_MUTED),
+            )
+            .min_size(egui::vec2(0.0, 24.0));
+            if ui.add(quit).on_hover_text("Close YTDownloader completely").clicked() {
+                app.quit(ui.ctx());
+            }
         });
     });
 }

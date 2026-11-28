@@ -12,15 +12,15 @@ function say(text, kind = "") {
 async function init() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   const link = tab && tab.url ? tab.url : "";
-  const onYouTube = isYouTubeUrl(link);
-  pageText.textContent = onYouTube ? (tab.title || link) : "Open a YouTube video to download it.";
+  const onSupportedSite = isSupportedUrl(link);
+  pageText.textContent = onSupportedSite ? (tab.title || link) : "Open a video page on a supported site (YouTube, Facebook, Instagram, TikTok, X, Vimeo and more).";
 
   const running = await isAppRunning();
   dot.className = "dot " + (running ? "ok" : "bad");
   statusText.textContent = running ? "YTDownloader is running" : "YTDownloader isn't running";
   if (!running) say("Open the YTDownloader app, then reopen this popup.", "error");
 
-  sendButton.disabled = !(running && onYouTube);
+  sendButton.disabled = !(running && onSupportedSite);
   sendButton.onclick = async () => {
     sendButton.disabled = true;
     try {

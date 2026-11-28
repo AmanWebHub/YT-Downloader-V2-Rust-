@@ -69,6 +69,12 @@ pub fn show(app: &mut DownloadApp, ui: &mut egui::Ui) {
             &mut app.auto_start_from_browser,
             "Start automatically when a link arrives from the browser extension",
         );
+        if app.tray_available() {
+            ui.checkbox(
+                &mut app.keep_in_tray,
+                "Keep running in the system tray when the window is closed",
+            );
+        }
 
         ui.add_space(6.0);
         ui.separator();
