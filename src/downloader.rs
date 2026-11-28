@@ -1,0 +1,344 @@
+//! Everything that talks to yt-dlp: building arguments, finding the tools in `bin`,
+//! running the process on a background thread and reporting progress back to the UI.
+
+use eframe::egui;
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc::Sender;
+use std::thread;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum DownloadFormat {
+    Video,
+    Audio,
+}
+
+impl DownloadFormat {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Video => "Video · MP4",
+            Self::Audio => "Audio · MP3",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Quality {
+    Best,
+    Up1080,
+    Up720,
+}
+
+impl Quality {
+    pub const ALL: [Quality; 3] = [Quality::Best, Quality::Up1080, Quality::Up720];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Best => "Best available",
+            Self::Up1080 => "Up to 1080p",
+            Self::Up720 => "Up to 720p",
+        }
+    }
+
+    fn selector(self) -> &'static str {
+        match self {
+            Self::Best => "bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4][acodec!=none]",
+            Self::Up1080 => {
+                "bv*[ext=mp4][height<=1080]+ba[ext=m4a]/b[ext=mp4][height<=1080][acodec!=none]"
+            }
+            Self::Up720 => {
+                "bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4][height<=720][acodec!=none]"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CookieBrowser {
+    Off,
+    Firefox,
+    Chrome,
+    Edge,
+    Brave,
+}
+
+impl CookieBrowser {
+    pub const ALL: [CookieBrowser; 5] = [
+        CookieBrowser::Off,
+        CookieBrowser::Firefox,
+        CookieBrowser::Chrome,
+        CookieBrowser::Edge,
+        CookieBrowser::Brave,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "None",
+            Self::Firefox => "Firefox",
+            Self::Chrome => "Chrome",
+            Self::Edge => "Edge",
+            Self::Brave => "Brave",
+        }
+    }
+
+    /// The name yt-dlp expects after `--cookies-from-browser`.
+    fn arg(self) -> Option<&'static str> {
+        match self {
+            Self::Off => None,
+            Self::Firefox => Some("firefox"),
+            Self::Chrome => Some("chrome"),
+            Self::Edge => Some("edge"),
+            Self::Brave => Some("brave"),
+        }
+    }
+}
+
+pub struct Request {
+    pub url: String,
+    pub playlist: bool,
+    pub format: DownloadFormat,
+    pub quality: Quality,
+    pub cookies: CookieBrowser,
+    pub output_folder: String,
+}
+
+pub enum Message {
+    Progress { text: String, fraction: Option<f32> },
+    Done { ok: bool, text: String },
+}
+
+/// Starts the download on a background thread. Results arrive through `sender`.
+pub fn spawn(request: Request, sender: Sender<Message>, ctx: egui::Context) {
+    thread::spawn(move || {
+        let args = build_args(&request);
+        let report = |message: Message| {
+            let _ = sender.send(message);
+            ctx.request_repaint(); // wake the UI so it picks the message up
+        };
+        let outcome = run(&args, &report);
+        report(outcome);
+    });
+}
+
+fn build_args(request: &Request) -> Vec<String> {
+    let mut args = vec![request.url.clone()];
+    if !request.playlist {
+        args.push("--no-playlist".to_owned());
+    }
+    match request.format {
+        DownloadFormat::Video => {
+            args.extend(["-f".to_owned(), request.quality.selector().to_owned()]);
+            args.extend(["--merge-output-format".to_owned(), "mp4".to_owned()]);
+        }
+        DownloadFormat::Audio => {
+            args.extend(
+                ["-x", "--audio-format", "mp3", "--no-keep-video"].map(String::from),
+            );
+        }
+    }
+    if let Some(browser) = request.cookies.arg() {
+        args.extend(["--cookies-from-browser".to_owned(), browser.to_owned()]);
+    }
+    args.extend([
+        "-o".to_owned(),
+        format!(
+            "{}/%(title)s.%(ext)s",
+            request.output_folder.trim_end_matches(['\\', '/'])
+        ),
+    ]);
+    args
+}
+
+fn fail(text: impl Into<String>) -> Message {
+    Message::Done {
+        ok: false,
+        text: text.into(),
+    }
+}
+
+fn run(args: &[String], report: &dyn Fn(Message)) -> Message {
+    let Some(bin_dir) = bundled_bin_dir() else {
+        return fail("Could not find the bin folder. Put a 'bin' folder next to YTDownloader.exe (or in the project folder when using cargo run) with yt-dlp.exe, ffmpeg.exe and deno.exe in it.");
+    };
+    let Some(yt_dlp) = bundled_tool(&bin_dir, "yt-dlp") else {
+        return fail(format!("yt-dlp.exe was not found in {}", bin_dir.display()));
+    };
+    if bundled_tool(&bin_dir, "ffmpeg").is_none() {
+        return fail(format!("ffmpeg.exe was not found in {}", bin_dir.display()));
+    }
+    let deno = bundled_tool(&bin_dir, "deno");
+    let is_youtube = args
+        .first()
+        .is_some_and(|url| url.contains("youtube.com") || url.contains("youtu.be"));
+    if is_youtube && deno.is_none() {
+        return fail(format!("deno.exe was not found in {}", bin_dir.display()));
+    }
+
+    let mut command = new_command(yt_dlp);
+    add_bin_to_path(&mut command, &bin_dir);
+    command
+        .args(args)
+        .arg("--newline")
+        .arg("--ffmpeg-location")
+        .arg(&bin_dir);
+    if let Some(deno) = deno {
+        command
+            .arg("--js-runtimes")
+            .arg(format!("deno:{}", deno.display()));
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    report(Message::Progress {
+        text: "Starting yt-dlp…".to_owned(),
+        fraction: None,
+    });
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return fail(format!("Could not start yt-dlp: {error}")),
+    };
+
+    // Read stderr on its own thread so the pipe never fills up and blocks yt-dlp.
+    let stderr_handle = child.stderr.take().map(|mut stderr| {
+        thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stderr.read_to_end(&mut bytes);
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    });
+
+    const SHOWN_PREFIXES: [&str; 5] = [
+        "[download]",
+        "[Merger]",
+        "[ExtractAudio]",
+        "[youtube]",
+        "[info]",
+    ];
+    let mut last_output = String::new();
+    if let Some(stdout) = child.stdout.take() {
+        for raw in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+            let line = String::from_utf8_lossy(&raw)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if line.is_empty() {
+                continue;
+            }
+            let fraction = parse_fraction(&line);
+            let relevant =
+                fraction.is_some() || SHOWN_PREFIXES.iter().any(|prefix| line.starts_with(prefix));
+            if relevant {
+                let text: String = line
+                    .strip_prefix("[download] ")
+                    .unwrap_or(&line)
+                    .chars()
+                    .take(120)
+                    .collect();
+                report(Message::Progress { text, fraction });
+            }
+            last_output = line;
+        }
+    }
+
+    let status = match child.wait() {
+        Ok(status) => status,
+        Err(error) => return fail(format!("yt-dlp stopped unexpectedly: {error}")),
+    };
+    let stderr_text = stderr_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
+
+    if status.success() {
+        Message::Done {
+            ok: true,
+            text: "Download finished successfully.".to_owned(),
+        }
+    } else {
+        let detail = if stderr_text.trim().is_empty() {
+            last_output
+        } else {
+            stderr_text
+        };
+        let uses_cookies = args.iter().any(|arg| arg == "--cookies-from-browser");
+        if detail.contains("not a bot") && !uses_cookies {
+            return fail("YouTube wants proof you're not a bot. Pick a browser under Cookies (Firefox works best), then try again.");
+        }
+        let mut message =
+            format_process_error(&format!("yt-dlp stopped with {status}"), &detail);
+        if uses_cookies && detail.to_lowercase().contains("cookie") {
+            message.push_str(" | Close that browser completely and retry, or use Firefox.");
+        }
+        fail(message)
+    }
+}
+
+/// Reads "[download]  42.0% of ..." and returns 0.42.
+fn parse_fraction(line: &str) -> Option<f32> {
+    let rest = line.strip_prefix("[download]")?.trim_start();
+    let end = rest.find('%')?;
+    let percent: f32 = rest[..end].trim().parse().ok()?;
+    Some((percent / 100.0).clamp(0.0, 1.0))
+}
+
+fn format_process_error(prefix: &str, text: &str) -> String {
+    let detail = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .rev()
+        .take(3)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    if detail.is_empty() {
+        format!("{prefix}. Check the link, format, or required tools and try again.")
+    } else {
+        let detail = detail.chars().take(360).collect::<String>();
+        format!("{prefix}: {detail}")
+    }
+}
+
+/// `bin` next to the exe first, then `bin` in the working directory (handy for `cargo run`).
+fn bundled_bin_dir() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    let beside_exe = exe_dir.join("bin");
+    if beside_exe.is_dir() {
+        return Some(beside_exe);
+    }
+    let beside_working_dir = std::env::current_dir().ok()?.join("bin");
+    beside_working_dir.is_dir().then_some(beside_working_dir)
+}
+
+fn bundled_tool(bin_dir: &Path, name: &str) -> Option<PathBuf> {
+    let exe = bin_dir.join(format!("{name}.exe"));
+    if exe.is_file() {
+        return Some(exe);
+    }
+    let no_ext = bin_dir.join(name);
+    no_ext.is_file().then_some(no_ext)
+}
+
+fn add_bin_to_path(command: &mut Command, bin_dir: &Path) {
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut paths = vec![bin_dir.to_path_buf()];
+    paths.extend(std::env::split_paths(&old_path));
+    if let Ok(path) = std::env::join_paths(paths) {
+        command.env("PATH", path);
+    }
+}
+
+/// Like `Command::new`, but never flashes a console window on Windows.
+fn new_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    #[allow(unused_mut)]
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command
+}
