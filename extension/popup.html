@@ -26,6 +26,11 @@
     select, input[type=text] { width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 8px;
              border: 1px solid #272f3e; background: #121721; color: #f5f7fc; font: inherit; font-size: 13px; }
     input[type=text] { margin-top: 6px; }
+    .folder-row { display: flex; gap: 6px; }
+    .folder-row select { flex: 1; min-width: 0; }
+    .small { padding: 8px 12px; border: 1px solid #272f3e; border-radius: 8px; background: #19202b;
+             color: #d9e0eb; font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap; }
+    .small:disabled { color: #5d6a7e; cursor: default; }
     .hint { margin-top: 4px; font-size: 11px; color: #7d8ba0; word-break: break-all; }
     #send { width: 100%; margin-top: 16px; padding: 11px; border: 0; border-radius: 10px;
             background: #eb4552; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
@@ -42,28 +47,34 @@
     <div class="status"><span id="dot" class="dot"></span><span id="status">Checking the app…</span></div>
     <div class="page" id="page">Looking at this tab…</div>
 
-    <label>Format</label>
-    <div class="seg">
-      <button id="fmt-video" class="on" type="button">MP4 video</button>
-      <button id="fmt-audio" type="button">MP3 audio</button>
+    <div id="main-view">
+      <label>Format</label>
+      <div class="seg">
+        <button id="fmt-video" class="on" type="button">MP4 video</button>
+        <button id="fmt-audio" type="button">MP3 audio</button>
+      </div>
+
+      <div id="quality-row">
+        <label for="quality">Quality</label>
+        <select id="quality">
+          <option value="best">Best available</option>
+          <option value="1080">Up to 1080p</option>
+          <option value="720">Up to 720p</option>
+        </select>
+      </div>
+
+      <label for="folder">Save to</label>
+      <div class="folder-row">
+        <select id="folder"></select>
+        <button id="browse" class="small" type="button">Browse…</button>
+      </div>
+      <div class="hint" id="folder-path"></div>
+      <div class="hint">Browse opens a Windows folder window (with a New folder button). If this popup closes while it is open, choose your folder and then click the extension icon again.</div>
+
+      <button id="send" disabled>Download this video</button>
+      <div id="message"></div>
     </div>
 
-    <div id="quality-row">
-      <label for="quality">Quality</label>
-      <select id="quality">
-        <option value="best">Best available</option>
-        <option value="1080">Up to 1080p</option>
-        <option value="720">Up to 720p</option>
-      </select>
-    </div>
-
-    <label for="folder">Save to</label>
-    <select id="folder"></select>
-    <input id="custom-folder" type="text" placeholder="D:\Videos" spellcheck="false" hidden />
-    <div class="hint" id="folder-path"></div>
-
-    <button id="send" disabled>Download this video</button>
-    <div id="message"></div>
   </main>
   <script src="app.js"></script>
   <script src="popup.js"></script>

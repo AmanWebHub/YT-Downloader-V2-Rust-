@@ -80,11 +80,43 @@ pub fn show(app: &mut DownloadApp, ui: &mut egui::Ui) {
         ui.separator();
         ui.add_space(6.0);
 
-        theme::field_label(ui, "SAVE TO");
-        ui.add_sized(
-            [ui.available_width(), 36.0],
-            egui::TextEdit::singleline(&mut app.output_folder),
-        );
+        ui.horizontal(|ui| {
+            theme::field_label(ui, "SAVE TO");
+            if app.folder_is_custom
+                && ui
+                    .small_button("Use the default folder")
+                    .on_hover_text("Videos go to Downloads\\Video, audio to Downloads\\Music")
+                    .clicked()
+            {
+                app.use_default_folder();
+            }
+        });
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - 104.0).max(120.0);
+            let response = ui.add_sized(
+                [width, 36.0],
+                egui::TextEdit::singleline(&mut app.output_folder),
+            );
+            if response.changed() {
+                app.folder_is_custom = true;
+            }
+            let label = if app.browsing { "Choosing…" } else { "Browse…" };
+            let browse = egui::Button::new(egui::RichText::new(label).strong())
+                .fill(theme::BUTTON)
+                .min_size(egui::vec2(96.0, 36.0));
+            if ui.add_enabled(!app.browsing, browse).clicked() {
+                app.browse_for_folder(ui.ctx());
+            }
+        });
+        if !app.folder_is_custom {
+            ui.label(
+                egui::RichText::new(
+                    "Videos are saved in Downloads\\Video and audio in Downloads\\Music unless you pick another folder.",
+                )
+                .size(11.0)
+                .color(theme::TEXT_DIM),
+            );
+        }
 
         ui.add_space(10.0);
         let label = if app.downloading {

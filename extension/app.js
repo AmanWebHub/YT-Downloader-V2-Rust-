@@ -52,7 +52,8 @@ async function isAppRunning() {
   }
 }
 
-// What the app currently has selected: { format, quality, folder, folders: [{name, path}] }.
+// What the app currently has selected: { format, quality, defaults: {video, audio},
+// folders: [{name, path}], picked: a folder chosen with Browse in the last minute or null }.
 // Returns null when the app is not running.
 async function getSettings() {
   try {
@@ -61,6 +62,29 @@ async function getSettings() {
   } catch {
     return null;
   }
+}
+
+// Opens the normal Windows folder window on this PC (it has its own "New folder" button).
+// `start` is the folder it should open in. Resolves with the chosen folder's full path, or null
+// if the window was closed without choosing. Note that the popup closes when that window takes
+// focus; the app then keeps the choice (see `picked` in getSettings) for a couple of minutes.
+async function pickFolder(start) {
+  let response;
+  try {
+    response = await fetch(`${APP_URL}/pick-folder`, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain", "X-YTDownloader": "1" },
+      body: JSON.stringify({ start }),
+    });
+  } catch {
+    throw new Error("YTDownloader isn't running.");
+  }
+  let data = {};
+  try {
+    data = await response.json();
+  } catch {}
+  if (!response.ok) throw new Error(data.error || "Could not open the folder window.");
+  return data.path || null;
 }
 
 // Sends a link to the app. `options` may hold { format: "video"|"audio",

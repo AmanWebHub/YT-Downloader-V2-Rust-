@@ -14,9 +14,10 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Request, Response, Server};
 
 pub const PORT: u16 = 47653;
@@ -59,6 +60,10 @@ pub struct Settings {
     pub format: DownloadFormat,
     pub quality: Quality,
     pub folder: String,
+    /// False while the app uses its default folder for the chosen format.
+    pub folder_is_custom: bool,
+    pub default_video_folder: String,
+    pub default_audio_folder: String,
 }
 
 pub type SharedSettings = Arc<Mutex<Settings>>;
@@ -71,7 +76,14 @@ pub struct Incoming {
     pub folder: Option<String>,
 }
 
+/// A folder chosen in the Windows folder window. The popup closes when that window opens, so the
+/// choice is kept here for a minute and shown again the next time the popup opens.
+type PendingPick = Arc<Mutex<Option<(String, Instant)>>>;
+const PICK_LIFETIME: Duration = Duration::from_secs(60);
+
 struct State {
+    pending_pick: PendingPick,
+    picking: Arc<AtomicBool>,
     sender: Sender<Incoming>,
     ctx: egui::Context,
     settings: SharedSettings,
@@ -90,6 +102,8 @@ pub fn start(
 ) -> Result<(), String> {
     let server = Server::http(("127.0.0.1", PORT)).map_err(|error| error.to_string())?;
     let state = State {
+        pending_pick: Arc::new(Mutex::new(None)),
+        picking: Arc::new(AtomicBool::new(false)),
         sender,
         ctx,
         settings,
@@ -139,11 +153,24 @@ fn handle(mut request: Request, state: &State) {
                 .iter()
                 .map(|(name, path)| json!({ "name": name, "path": path }))
                 .collect();
+            let picked = state
+                .pending_pick
+                .lock()
+                .ok()
+                .and_then(|pick| pick.clone())
+                .filter(|(_, when)| when.elapsed() < PICK_LIFETIME)
+                .map(|(path, _)| path);
             let body = json!({
                 "app": "YTDownloader",
+                "picked": picked,
                 "format": current.format.key(),
                 "quality": current.quality.key(),
                 "folder": current.folder,
+                "folder_is_custom": current.folder_is_custom,
+                "defaults": {
+                    "video": current.default_video_folder,
+                    "audio": current.default_audio_folder,
+                },
                 "folders": folders,
             });
             respond(request, 200, &body.to_string(), origin);
@@ -160,19 +187,59 @@ fn handle(mut request: Request, state: &State) {
             (state.on_focus)();
             respond(request, 200, r#"{"app":"YTDownloader"}"#, None);
         }
+        // Opens the normal Windows folder window on this PC and answers with the chosen folder.
+        (Method::Post, "/pick-folder") => {
+            if origin.is_none() || header_value(&request, "X-YTDownloader").is_none() {
+                respond(request, 403, r#"{"error":"forbidden"}"#, None);
+                return;
+            }
+            let Some(body) = read_body(&mut request) else {
+                respond(request, 400, r#"{"error":"Could not read the request."}"#, origin);
+                return;
+            };
+            let start = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|value| value.get("start").and_then(Value::as_str).map(str::to_owned))
+                .unwrap_or_default();
+            if state.picking.swap(true, Ordering::SeqCst) {
+                let body = r#"{"error":"A folder window is already open on your PC."}"#;
+                respond(request, 409, body, origin);
+                return;
+            }
+            let pending = Arc::clone(&state.pending_pick);
+            let picking = Arc::clone(&state.picking);
+            let origin = origin.map(str::to_owned);
+            // The dialog waits for the user, so it must not block the other requests.
+            thread::spawn(move || {
+                let picked = pick_folder(&start);
+                picking.store(false, Ordering::SeqCst);
+                let origin = origin.as_deref();
+                match picked {
+                    Some(path) => {
+                        if let Ok(mut pending) = pending.lock() {
+                            *pending = Some((path.clone(), Instant::now()));
+                        }
+                        let body = json!({ "path": path }).to_string();
+                        respond(request, 200, &body, origin);
+                    }
+                    None => respond(request, 200, r#"{"cancelled":true}"#, origin),
+                }
+            });
+        }
         (Method::Post, "/download") => {
             if origin.is_none() || header_value(&request, "X-YTDownloader").is_none() {
                 respond(request, 403, r#"{"error":"forbidden"}"#, None);
                 return;
             }
-            let mut body = String::new();
-            let read = request.as_reader().take(8192).read_to_string(&mut body);
-            if read.is_err() {
+            let Some(body) = read_body(&mut request) else {
                 respond(request, 400, r#"{"error":"Could not read the request."}"#, origin);
                 return;
-            }
+            };
             match parse_download(&body) {
                 Ok(incoming) => {
+                    if let Ok(mut pending) = state.pending_pick.lock() {
+                        *pending = None;
+                    }
                     let _ = state.sender.send(incoming);
                     (state.on_link)(); // e.g. bring the window back from the tray
                     state.ctx.request_repaint();
@@ -187,6 +254,57 @@ fn handle(mut request: Request, state: &State) {
         _ => respond(request, 404, r#"{"error":"not found"}"#, origin),
     }
 }
+
+fn read_body(request: &mut Request) -> Option<String> {
+    let mut body = String::new();
+    request
+        .as_reader()
+        .take(8192)
+        .read_to_string(&mut body)
+        .ok()
+        .map(|_| body)
+}
+
+/// Shows the Windows folder window (it has its own "New folder" button).
+fn pick_folder(start: &str) -> Option<String> {
+    allow_foreground();
+    let mut dialog = rfd::FileDialog::new().set_title("Choose the download folder");
+    let mut dir = PathBuf::from(start.trim().trim_matches('"'));
+    if dir.is_absolute() {
+        while !dir.is_dir() {
+            if !dir.pop() {
+                break;
+            }
+        }
+        if dir.is_dir() {
+            dialog = dialog.set_directory(dir);
+        }
+    }
+    dialog
+        .pick_folder()
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+/// The browser is in front when the extension asks, and Windows normally lets a background
+/// program's window open *behind* it. A quick Alt tap makes Windows treat this program as having
+/// just received input, so the folder window comes to the front.
+#[cfg(windows)]
+fn allow_foreground() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn keybd_event(virtual_key: u8, scan_code: u8, flags: u32, extra_info: usize);
+    }
+    const VK_MENU: u8 = 0x12;
+    const KEYEVENTF_KEYUP: u32 = 0x0002;
+    // SAFETY: plain input events with no pointers involved.
+    unsafe {
+        keybd_event(VK_MENU, 0, 0, 0);
+        keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0);
+    }
+}
+
+#[cfg(not(windows))]
+fn allow_foreground() {}
 
 /// Accepts either a plain link (older extension) or JSON `{url, format, quality, folder}`.
 fn parse_download(body: &str) -> Result<Incoming, &'static str> {
