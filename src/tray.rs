@@ -22,6 +22,7 @@ mod win {
         fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
     }
 
+    const SW_HIDE: i32 = 0;
     const SW_SHOWMINNOACTIVE: i32 = 7;
     const SW_RESTORE: i32 = 9;
 
@@ -39,12 +40,20 @@ mod win {
             ShowWindow(hwnd as *mut c_void, SW_SHOWMINNOACTIVE);
         }
     }
+
+    pub fn hide(hwnd: isize) {
+        // SAFETY: `hwnd` is the handle of our own main window.
+        unsafe {
+            ShowWindow(hwnd as *mut c_void, SW_HIDE);
+        }
+    }
 }
 
 #[cfg(not(windows))]
 mod win {
     pub fn restore(_hwnd: isize) {}
     pub fn show_minimized(_hwnd: isize) {}
+    pub fn hide(_hwnd: isize) {}
 }
 
 /// Cheap to clone; shared between the UI, the tray handlers and the extension server.
@@ -57,7 +66,11 @@ pub struct TrayState {
 }
 
 impl TrayState {
-    pub fn mark_hidden(&self) {
+    /// Hides the window. This must go through Win32 as well: winit keeps its own idea of
+    /// whether the window is visible, and since we show it through Win32 (tray click),
+    /// `ViewportCommand::Visible(false)` would be ignored as "already hidden".
+    pub fn hide(&self) {
+        win::hide(self.hwnd);
         self.hidden.store(true, Ordering::SeqCst);
     }
 

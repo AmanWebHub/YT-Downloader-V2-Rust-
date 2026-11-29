@@ -123,10 +123,9 @@ impl DownloadApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+    fn hide_to_tray(&mut self) {
         if let Some(tray) = &self.tray {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-            tray.state.mark_hidden();
+            tray.state.hide();
         }
         self.rehide_after_download = false;
     }
@@ -205,7 +204,7 @@ impl DownloadApp {
                     }
                     self.set_status(if ok { Tone::Success } else { Tone::Error }, text);
                     if self.rehide_after_download {
-                        self.hide_to_tray(ctx);
+                        self.hide_to_tray();
                     }
                 }
             }
@@ -249,7 +248,7 @@ impl eframe::App for DownloadApp {
             {
                 // The close button hides the window to the tray; Quit exits for real.
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.hide_to_tray(ctx);
+                self.hide_to_tray();
             }
         }
 
