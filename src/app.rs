@@ -1,13 +1,14 @@
 //! Application state and the eframe update loop. Drawing lives in `ui/`, yt-dlp work in `downloader`.
 
 use crate::downloader::{self, CookieBrowser, DownloadFormat, Message, Quality, Request};
-use crate::local_server;
+use crate::local_server::{self, Incoming, Settings, SharedSettings};
 use crate::screenshot::ScreenshotMode;
 use crate::tray::{self, Tray};
 use crate::ui;
 use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -48,7 +49,8 @@ pub struct DownloadApp {
     pub records: Vec<DownloadRecord>,
     sender: Sender<Message>,
     receiver: Receiver<Message>,
-    incoming: Receiver<String>,
+    incoming: Receiver<Incoming>,
+    shared_settings: SharedSettings,
     screenshot: Option<ScreenshotMode>,
     tray: Option<Tray>,
     rehide_after_download: bool,
@@ -58,6 +60,16 @@ impl DownloadApp {
     pub fn new(cc: &eframe::CreationContext<'_>, screenshot_path: Option<PathBuf>) -> Self {
         let (sender, receiver) = mpsc::channel();
         let (link_sender, incoming) = mpsc::channel();
+        let downloads = std::env::var_os("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+            .join("Downloads");
+        let output_folder = downloads.to_string_lossy().into_owned();
+        let shared_settings: SharedSettings = Arc::new(Mutex::new(Settings {
+            format: DownloadFormat::Video,
+            quality: Quality::Best,
+            folder: output_folder.clone(),
+        }));
         // No tray and no extension port in screenshot mode.
         let tray = if screenshot_path.is_none() { tray::create(cc) } else { None };
         let tray_state = tray.as_ref().map(|tray| tray.state.clone());
@@ -67,6 +79,7 @@ impl DownloadApp {
             && local_server::start(
                 link_sender,
                 cc.egui_ctx.clone(),
+                shared_settings.clone(),
                 move || {
                     if let Some(state) = &tray_state {
                         state.wake_if_hidden();
@@ -81,14 +94,10 @@ impl DownloadApp {
                 },
             )
             .is_ok();
-        let downloads = std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-            .join("Downloads");
 
         Self {
             url: String::new(),
-            output_folder: downloads.to_string_lossy().into_owned(),
+            output_folder,
             format: DownloadFormat::Video,
             quality: Quality::Best,
             cookies: CookieBrowser::Off,
@@ -105,9 +114,24 @@ impl DownloadApp {
             sender,
             receiver,
             incoming,
+            shared_settings,
             screenshot: screenshot_path.map(ScreenshotMode::new),
             tray,
             rehide_after_download: false,
+        }
+    }
+
+    /// Lets the extension popup show what is currently selected.
+    fn sync_settings(&self) {
+        let current = Settings {
+            format: self.format,
+            quality: self.quality,
+            folder: self.output_folder.clone(),
+        };
+        if let Ok(mut shared) = self.shared_settings.lock() {
+            if *shared != current {
+                *shared = current;
+            }
         }
     }
 
@@ -211,8 +235,18 @@ impl DownloadApp {
         }
 
         // Links sent by the browser extension.
-        while let Ok(link) = self.incoming.try_recv() {
-            self.url = link;
+        while let Ok(incoming) = self.incoming.try_recv() {
+            self.url = incoming.url;
+            // Choices made in the extension popup also become the app's current choices.
+            if let Some(format) = incoming.format {
+                self.format = format;
+            }
+            if let Some(quality) = incoming.quality {
+                self.quality = quality;
+            }
+            if let Some(folder) = incoming.folder {
+                self.output_folder = folder;
+            }
             if self.auto_start_from_browser && !self.downloading {
                 self.start_download(ctx);
             } else if self.downloading {
@@ -261,6 +295,7 @@ impl eframe::App for DownloadApp {
             screenshot.tick(ctx);
         }
 
+        self.sync_settings();
         ui::draw(self, ctx);
     }
 }

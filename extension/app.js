@@ -52,14 +52,27 @@ async function isAppRunning() {
   }
 }
 
-// Resolves when the app accepted the link, throws an Error with a readable message otherwise.
-async function sendToApp(link) {
+// What the app currently has selected: { format, quality, folder, folders: [{name, path}] }.
+// Returns null when the app is not running.
+async function getSettings() {
+  try {
+    const response = await fetch(`${APP_URL}/settings`, { cache: "no-store" });
+    return response.ok ? await response.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+// Sends a link to the app. `options` may hold { format: "video"|"audio",
+// quality: "best"|"1080"|"720", folder: "D:\\Videos" }; anything left out uses the app's setting.
+// Resolves when the app accepted it, throws an Error with a readable message otherwise.
+async function sendToApp(link, options = {}) {
   let response;
   try {
     response = await fetch(`${APP_URL}/download`, {
       method: "POST",
       headers: { "Content-Type": "text/plain", "X-YTDownloader": "1" },
-      body: link,
+      body: JSON.stringify({ url: link, ...options }),
     });
   } catch {
     throw new Error("YTDownloader isn't running. Open the app and try again.");

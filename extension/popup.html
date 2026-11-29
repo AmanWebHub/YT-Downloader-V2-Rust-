@@ -5,7 +5,7 @@
   <title>YTDownloader</title>
   <style>
     :root { color-scheme: dark; }
-    body { margin: 0; width: 320px; background: #0f131b; color: #f5f7fc;
+    body { margin: 0; width: 340px; background: #0f131b; color: #f5f7fc;
            font: 14px/1.4 "Segoe UI", system-ui, sans-serif; }
     main { padding: 16px; }
     h1 { margin: 0 0 12px; font-size: 16px; display: flex; align-items: center; gap: 8px; }
@@ -17,12 +17,23 @@
     .page { margin: 12px 0; padding: 10px 12px; background: #19202b; border: 1px solid #272f3e;
             border-radius: 10px; font-size: 12px; color: #d9e0eb; overflow: hidden;
             text-overflow: ellipsis; white-space: nowrap; }
-    button { width: 100%; padding: 11px; border: 0; border-radius: 10px; background: #eb4552;
-             color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
-    button:disabled { background: #2e3849; color: #7d8ba0; cursor: default; }
+    label { display: block; margin: 12px 0 5px; font-size: 10px; font-weight: 700;
+            letter-spacing: .06em; color: #909cb0; text-transform: uppercase; }
+    .seg { display: flex; gap: 6px; }
+    .seg button { flex: 1; padding: 8px; border: 1px solid #272f3e; border-radius: 8px;
+                  background: #19202b; color: #d9e0eb; font: inherit; font-size: 13px; cursor: pointer; }
+    .seg button.on { background: #eb4552; border-color: #eb4552; color: #fff; font-weight: 600; }
+    select, input[type=text] { width: 100%; box-sizing: border-box; padding: 8px 10px; border-radius: 8px;
+             border: 1px solid #272f3e; background: #121721; color: #f5f7fc; font: inherit; font-size: 13px; }
+    input[type=text] { margin-top: 6px; }
+    .hint { margin-top: 4px; font-size: 11px; color: #7d8ba0; word-break: break-all; }
+    #send { width: 100%; margin-top: 16px; padding: 11px; border: 0; border-radius: 10px;
+            background: #eb4552; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
+    #send:disabled { background: #2e3849; color: #7d8ba0; cursor: default; }
     #message { margin-top: 10px; min-height: 18px; font-size: 12px; color: #9aa4b6; }
     #message.error { color: #ff7878; }
     #message.success { color: #70dcae; }
+    [hidden] { display: none !important; }
   </style>
 </head>
 <body>
@@ -30,6 +41,27 @@
     <h1><span>◉</span> YTDownloader</h1>
     <div class="status"><span id="dot" class="dot"></span><span id="status">Checking the app…</span></div>
     <div class="page" id="page">Looking at this tab…</div>
+
+    <label>Format</label>
+    <div class="seg">
+      <button id="fmt-video" class="on" type="button">MP4 video</button>
+      <button id="fmt-audio" type="button">MP3 audio</button>
+    </div>
+
+    <div id="quality-row">
+      <label for="quality">Quality</label>
+      <select id="quality">
+        <option value="best">Best available</option>
+        <option value="1080">Up to 1080p</option>
+        <option value="720">Up to 720p</option>
+      </select>
+    </div>
+
+    <label for="folder">Save to</label>
+    <select id="folder"></select>
+    <input id="custom-folder" type="text" placeholder="D:\Videos" spellcheck="false" hidden />
+    <div class="hint" id="folder-path"></div>
+
     <button id="send" disabled>Download this video</button>
     <div id="message"></div>
   </main>

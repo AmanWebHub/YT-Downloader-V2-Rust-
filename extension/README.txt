@@ -5,6 +5,10 @@ Install while developing:
 2. Turn on Developer mode
 3. Click "Load unpacked" and choose this "extension" folder
 
+The popup lets you choose MP4 or MP3, the quality (MP4 only) and the folder before sending.
+It starts from what the app currently has selected, and your choices become the app's choices.
+Right-click > "Download with YTDownloader" uses the app's current settings.
+
 The YTDownloader app must be running. The extension only talks to
 http://127.0.0.1:47653 on your own computer.
 

@@ -15,6 +15,22 @@ pub enum DownloadFormat {
 }
 
 impl DownloadFormat {
+    /// The name used by the browser extension.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Video => "video",
+            Self::Audio => "audio",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "video" => Some(Self::Video),
+            "audio" => Some(Self::Audio),
+            _ => None,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Video => "Video · MP4",
@@ -32,6 +48,24 @@ pub enum Quality {
 
 impl Quality {
     pub const ALL: [Quality; 3] = [Quality::Best, Quality::Up1080, Quality::Up720];
+
+    /// The name used by the browser extension.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Best => "best",
+            Self::Up1080 => "1080",
+            Self::Up720 => "720",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "best" => Some(Self::Best),
+            "1080" => Some(Self::Up1080),
+            "720" => Some(Self::Up720),
+            _ => None,
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -153,7 +187,11 @@ fn build_args(request: &Request) -> Vec<String> {
         "-o".to_owned(),
         format!(
             "{}/%(title)s.%(ext)s",
-            request.output_folder.trim_end_matches(['\\', '/'])
+            // `%` must be doubled so yt-dlp does not read it as part of its output template.
+            request
+                .output_folder
+                .trim_end_matches(['\\', '/'])
+                .replace('%', "%%")
         ),
     ]);
     args
