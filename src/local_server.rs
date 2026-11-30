@@ -22,6 +22,10 @@ use tiny_http::{Header, Method, Request, Response, Server};
 
 pub const PORT: u16 = 47653;
 
+/// Bumped when the extension needs something new from the app. The popup compares it with its own
+/// number and tells the user when the running app is out of date.
+const API_VERSION: u32 = 4;
+
 /// Origins allowed to talk to the app. Add the Chrome Web Store ID here if you ever publish the extension.
 const ALLOWED_ORIGINS: [&str; 1] = ["chrome-extension://aeafojgppecfanlbjiokfeecekcmddfb"];
 
@@ -76,9 +80,10 @@ pub struct Incoming {
     pub folder: Option<String>,
 }
 
-/// A folder chosen in the Windows folder window. The popup closes when that window opens, so the
-/// choice is kept here for a minute and shown again the next time the popup opens.
-type PendingPick = Arc<Mutex<Option<(String, Instant)>>>;
+/// A folder chosen in the Windows folder window, with the video it was chosen for. The popup closes
+/// when that window opens, so the choice is kept here for a minute and shown again when the popup is
+/// reopened on the same video (never for another video).
+type PendingPick = Arc<Mutex<Option<(String, String, Instant)>>>;
 const PICK_LIFETIME: Duration = Duration::from_secs(60);
 
 struct State {
@@ -87,7 +92,6 @@ struct State {
     sender: Sender<Incoming>,
     ctx: egui::Context,
     settings: SharedSettings,
-    folders: Vec<(String, String)>,
     on_link: Box<dyn Fn() + Send>,
     on_focus: Box<dyn Fn() + Send>,
 }
@@ -107,7 +111,6 @@ pub fn start(
         sender,
         ctx,
         settings,
-        folders: known_folders(),
         on_link: Box::new(on_link),
         on_focus: Box::new(on_focus),
     };
@@ -137,9 +140,18 @@ fn handle(mut request: Request, state: &State) {
     let path = request.url().to_owned();
     match (method, path.as_str()) {
         (Method::Options, _) => respond(request, 200, "", origin),
-        (Method::Get, "/ping") => respond(request, 200, r#"{"app":"YTDownloader"}"#, origin),
+        (Method::Get, "/ping") => {
+            let body = json!({ "app": "YTDownloader", "api": API_VERSION }).to_string();
+            respond(request, 200, &body, origin);
+        }
         (Method::Get, "/settings") => {
-            if origin.is_none() {
+            // Our extension is identified by its Origin, or by the custom header (a web page cannot
+            // send that header to us: the browser would first ask, and we never agree).
+            let foreign_origin =
+                origin.is_none() && header_value(&request, "Origin").is_some();
+            if foreign_origin
+                || (origin.is_none() && header_value(&request, "X-YTDownloader").is_none())
+            {
                 respond(request, 403, r#"{"error":"forbidden"}"#, None);
                 return;
             }
@@ -148,21 +160,18 @@ fn handle(mut request: Request, state: &State) {
                 respond(request, 500, r#"{"error":"settings unavailable"}"#, origin);
                 return;
             };
-            let folders: Vec<Value> = state
-                .folders
-                .iter()
-                .map(|(name, path)| json!({ "name": name, "path": path }))
-                .collect();
-            let picked = state
+            let (picked, picked_for) = state
                 .pending_pick
                 .lock()
                 .ok()
                 .and_then(|pick| pick.clone())
-                .filter(|(_, when)| when.elapsed() < PICK_LIFETIME)
-                .map(|(path, _)| path);
+                .filter(|(_, _, when)| when.elapsed() < PICK_LIFETIME)
+                .map(|(path, video, _)| (Some(path), Some(video)))
+                .unwrap_or((None, None));
             let body = json!({
                 "app": "YTDownloader",
                 "picked": picked,
+                "picked_for": picked_for,
                 "format": current.format.key(),
                 "quality": current.quality.key(),
                 "folder": current.folder,
@@ -171,7 +180,6 @@ fn handle(mut request: Request, state: &State) {
                     "video": current.default_video_folder,
                     "audio": current.default_audio_folder,
                 },
-                "folders": folders,
             });
             respond(request, 200, &body.to_string(), origin);
         }
@@ -197,10 +205,17 @@ fn handle(mut request: Request, state: &State) {
                 respond(request, 400, r#"{"error":"Could not read the request."}"#, origin);
                 return;
             };
-            let start = serde_json::from_str::<Value>(&body)
-                .ok()
-                .and_then(|value| value.get("start").and_then(Value::as_str).map(str::to_owned))
-                .unwrap_or_default();
+            let value = serde_json::from_str::<Value>(&body).unwrap_or(Value::Null);
+            let text = |key: &str| {
+                value
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_default()
+            };
+            let start = text("start");
+            // Identifies the video the folder is for, so another video never inherits it.
+            let video: String = text("for").chars().take(300).collect();
             if state.picking.swap(true, Ordering::SeqCst) {
                 let body = r#"{"error":"A folder window is already open on your PC."}"#;
                 respond(request, 409, body, origin);
@@ -217,7 +232,7 @@ fn handle(mut request: Request, state: &State) {
                 match picked {
                     Some(path) => {
                         if let Ok(mut pending) = pending.lock() {
-                            *pending = Some((path.clone(), Instant::now()));
+                            *pending = Some((path.clone(), video, Instant::now()));
                         }
                         let body = json!({ "path": path }).to_string();
                         respond(request, 200, &body, origin);
@@ -373,22 +388,6 @@ fn valid_folder(folder: &str) -> Option<String> {
         return None;
     }
     Path::new(folder).is_absolute().then(|| folder.to_owned())
-}
-
-/// Common folders offered in the extension popup (only those that exist).
-fn known_folders() -> Vec<(String, String)> {
-    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
-        return Vec::new();
-    };
-    let home = PathBuf::from(home);
-    ["Downloads", "Videos", "Music", "Desktop"]
-        .iter()
-        .filter_map(|name| {
-            let path = home.join(name);
-            path.is_dir()
-                .then(|| (name.to_string(), path.to_string_lossy().into_owned()))
-        })
-        .collect()
 }
 
 /// Asks an already running copy of the app to show its window. Returns true if one answered.

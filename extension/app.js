@@ -43,24 +43,54 @@ function isSupportedUrl(value) {
   }
 }
 
-async function isAppRunning() {
+// A short id for the video on a page, so "this video" can be told apart from the next one
+// (including each YouTube Short). Links to the same video give the same key.
+function videoKey(value) {
   try {
-    const response = await fetch(`${APP_URL}/ping`, { cache: "no-store" });
-    return response.ok;
+    const url = new URL(value);
+    const host = url.hostname.toLowerCase();
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (host === "youtu.be" && parts[0]) return "yt:" + parts[0];
+    if (host === "youtube.com" || host.endsWith(".youtube.com")) {
+      if (parts[0] === "watch" && url.searchParams.get("v")) return "yt:" + url.searchParams.get("v");
+      if (["shorts", "live", "embed", "v"].includes(parts[0]) && parts[1]) return "yt:" + parts[1];
+    }
+    return url.origin + url.pathname + url.search;
   } catch {
-    return false;
+    return String(value);
   }
 }
 
-// What the app currently has selected: { format, quality, defaults: {video, audio},
-// folders: [{name, path}], picked: a folder chosen with Browse in the last minute or null }.
-// Returns null when the app is not running.
-async function getSettings() {
+// The app's answer to /ping ({ app, api }) or null when it cannot be reached.
+async function pingApp() {
   try {
-    const response = await fetch(`${APP_URL}/settings`, { cache: "no-store" });
+    const response = await fetch(`${APP_URL}/ping`, { cache: "no-store" });
     return response.ok ? await response.json() : null;
   } catch {
     return null;
+  }
+}
+
+async function isAppRunning() {
+  return (await pingApp()) !== null;
+}
+
+// The newest app version this extension is written for (see API_VERSION in src/local_server.rs).
+var EXPECTED_API = 4;
+
+// What the app currently has selected. Resolves with { data } or { error }.
+// data: { format, quality, defaults: {video, audio}, picked, picked_for } where `picked` is a folder
+// chosen with Browse in the last minute and `picked_for` the videoKey() it was chosen for.
+async function getSettings() {
+  try {
+    const response = await fetch(`${APP_URL}/settings`, {
+      cache: "no-store",
+      headers: { "X-YTDownloader": "1" },
+    });
+    if (!response.ok) return { error: `the app answered ${response.status}` };
+    return { data: await response.json() };
+  } catch (error) {
+    return { error: "the request failed" };
   }
 }
 
@@ -68,13 +98,13 @@ async function getSettings() {
 // `start` is the folder it should open in. Resolves with the chosen folder's full path, or null
 // if the window was closed without choosing. Note that the popup closes when that window takes
 // focus; the app then keeps the choice (see `picked` in getSettings) for a couple of minutes.
-async function pickFolder(start) {
+async function pickFolder(start, forVideo) {
   let response;
   try {
     response = await fetch(`${APP_URL}/pick-folder`, {
       method: "POST",
       headers: { "Content-Type": "text/plain", "X-YTDownloader": "1" },
-      body: JSON.stringify({ start }),
+      body: JSON.stringify({ start, for: forVideo }),
     });
   } catch {
     throw new Error("YTDownloader isn't running.");

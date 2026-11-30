@@ -27,7 +27,11 @@
              border: 1px solid #272f3e; background: #121721; color: #f5f7fc; font: inherit; font-size: 13px; }
     input[type=text] { margin-top: 6px; }
     .folder-row { display: flex; gap: 6px; }
-    .folder-row select { flex: 1; min-width: 0; }
+    .folder-row input { flex: 1; min-width: 0; margin: 0; text-overflow: ellipsis; }
+    input[type=text][readonly] { cursor: default; }
+    #recent { margin-top: 6px; }
+    .link { margin-top: 6px; padding: 0; border: 0; background: none; color: #eb4552; font: inherit;
+            font-size: 12px; cursor: pointer; text-decoration: underline; }
     .small { padding: 8px 12px; border: 1px solid #272f3e; border-radius: 8px; background: #19202b;
              color: #d9e0eb; font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap; }
     .small:disabled { color: #5d6a7e; cursor: default; }
@@ -63,12 +67,13 @@
         </select>
       </div>
 
-      <label for="folder">Save to</label>
+      <label for="folder-box">Save to</label>
       <div class="folder-row">
-        <select id="folder"></select>
+        <input id="folder-box" type="text" readonly value="Loading…" />
         <button id="browse" class="small" type="button">Browse…</button>
       </div>
-      <div class="hint" id="folder-path"></div>
+      <select id="recent" hidden></select>
+      <button id="reset" class="link" type="button" hidden>Use the default folder</button>
       <div class="hint">Browse opens a Windows folder window (with a New folder button). If this popup closes while it is open, choose your folder and then click the extension icon again.</div>
 
       <button id="send" disabled>Download this video</button>
