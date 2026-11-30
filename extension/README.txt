@@ -5,6 +5,13 @@ Install while developing:
 2. Turn on Developer mode
 3. Click "Load unpacked" and choose this "extension" folder
 
+The popup lets you choose MP4 or MP3, the quality (MP4 only) and the folder before sending.
+Format and quality start from what the app has selected. The folder always starts at the default
+(Downloads\Video for video, Downloads\Music for audio); a Recent or Browse choice applies to that
+download only. Browse opens the Windows folder window; if the popup closes while it is open,
+choose your folder and click the extension icon again (the app remembers it for one minute).
+Right-click > "Download with YTDownloader" uses the app's current settings.
+
 The YTDownloader app must be running. The extension only talks to
 http://127.0.0.1:47653 on your own computer.
 

@@ -1,12 +1,13 @@
 {
   "manifest_version": 3,
   "name": "YTDownloader",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Send the current YouTube video to the YTDownloader desktop app.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsWu9GNgxDFgJcS2ozb2OwARSb5jBQCEdjUog2zhauCFxVbepemZLZS5pxUKZBOjZwkK1od+CKM+n7kYzbUWKJmbhAWKjd5R36own+YFmnkwVR50UNQL+G7DuYau33aZumHXTiFHerQ3t2PAccAMTPJ0ZMz7fV6EshqpJYskVaNndndjVt/LyidWmWWXUwDtVmQHAiY7tpPHy2ue7mfOmCtGFcvf92+RTAcORjpYvU9XIuzAv8oGw/6wM4XLAeGzZoljoDGkSCjRPCA3VT0NmOEQLKj0JLd+7nOxzy3UTdcyij4BBff7EZX6m6s6fnzlGNyKNhUVZt+0o7owNObZrfwIDAQAB",
   "permissions": [
     "activeTab",
-    "contextMenus"
+    "contextMenus",
+    "storage"
   ],
   "host_permissions": [
     "http://127.0.0.1:47653/*"
