@@ -30,7 +30,7 @@ pub fn show(app: &mut DownloadApp, ui: &mut egui::Ui) {
             }
         });
         ui.label(
-            egui::RichText::new("Supports individual videos and, when enabled below, playlists.")
+            egui::RichText::new("Supports individual videos and full playlists. Video links that also contain a playlist can offer a choice.")
                 .size(11.0)
                 .color(theme::TEXT_DIM),
         );

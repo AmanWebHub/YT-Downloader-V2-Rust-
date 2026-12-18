@@ -62,7 +62,7 @@ pub fn show(app: &mut DownloadApp, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         ui.checkbox(
             &mut app.playlist,
-            "Download the full playlist when the link contains one",
+            "Enable full playlists for video links that also contain a playlist",
         );
 
         ui.checkbox(
@@ -142,5 +142,11 @@ pub fn show(app: &mut DownloadApp, ui: &mut egui::Ui) {
             Tone::Error => theme::BAD,
         };
         ui.label(egui::RichText::new(&app.status).size(12.0).color(color));
+        if app.last_completed_folder.is_some() {
+            ui.add_space(6.0);
+            if ui.button("Open Download Folder").clicked() {
+                app.open_last_completed_folder();
+            }
+        }
     });
 }
