@@ -33,7 +33,7 @@ impl DownloadFormat {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Video => "Video · MP4",
+            Self::Video => "Video",
             Self::Audio => "Audio · MP3",
         }
     }
@@ -84,6 +84,17 @@ impl Quality {
             Self::Up720 => {
                 "bv*[ext=mp4][height<=720]+ba[ext=m4a]/b[ext=mp4][height<=720][acodec!=none]"
             }
+        }
+    }
+
+    /// External media URLs can expose MPEG-TS/HLS formats rather than MP4/M4A.
+    /// Keep the user's resolution ceiling while allowing yt-dlp to choose the
+    /// actual container and codecs advertised by the manifest.
+    fn external_media_selector(self) -> &'static str {
+        match self {
+            Self::Best => "bv*+ba/b",
+            Self::Up1080 => "bv*[height<=1080]+ba/b[height<=1080]",
+            Self::Up720 => "bv*[height<=720]+ba/b[height<=720]",
         }
     }
 }
@@ -139,6 +150,11 @@ pub struct Request {
     pub cookies: CookieBrowser,
     pub cookies_file: String,
     pub output_folder: String,
+    pub referer: Option<String>,
+    pub origin: Option<String>,
+    /// True when the browser extension supplied a direct media/manifest URL.
+    /// Such URLs may provide MPEG-TS or another non-MP4 format.
+    pub media_url: bool,
 }
 
 pub enum Message {
@@ -183,14 +199,32 @@ fn build_args(request: &Request) -> Vec<String> {
     });
     match request.format {
         DownloadFormat::Video => {
-            args.extend(["-f".to_owned(), request.quality.selector().to_owned()]);
-            args.extend(["--merge-output-format".to_owned(), "mp4".to_owned()]);
+            let selector = if request.media_url {
+                request.quality.external_media_selector()
+            } else {
+                request.quality.selector()
+            };
+            args.extend(["-f".to_owned(), selector.to_owned()]);
+            if request.media_url {
+                // Do not force MP4 for HLS sources. Some sites (including AniSrc)
+                // expose MPEG-TS; yt-dlp/FFmpeg should preserve the source container.
+                // --hls-use-mpegts also keeps HLS output in a transport-stream container.
+                args.push("--hls-use-mpegts".to_owned());
+            } else {
+                args.extend(["--merge-output-format".to_owned(), "mp4".to_owned()]);
+            }
         }
         DownloadFormat::Audio => {
             args.extend(
                 ["-x", "--audio-format", "mp3", "--no-keep-video"].map(String::from),
             );
         }
+    }
+    if let Some(referer) = request.referer.as_deref().filter(|value| !value.is_empty()) {
+        args.extend(["--referer".to_owned(), referer.to_owned()]);
+    }
+    if let Some(origin) = request.origin.as_deref().filter(|value| !value.is_empty()) {
+        args.extend(["--add-headers".to_owned(), format!("Origin: {origin}")]);
     }
     if request.cookies == CookieBrowser::File {
         let path = request.cookies_file.trim().trim_matches('"');
@@ -462,6 +496,9 @@ mod tests {
             cookies: CookieBrowser::Off,
             cookies_file: String::new(),
             output_folder: r"C:\Downloads\Video".to_owned(),
+            referer: Some("https://anisrc.com/anilist/21/1180/sub?autoplay=1".to_owned()),
+            origin: Some("https://anisrc.com".to_owned()),
+            media_url: false,
         }
     }
 
@@ -485,11 +522,46 @@ mod tests {
     }
 
     #[test]
+    fn external_media_uses_available_formats_and_preserves_hls_transport_stream() {
+        let mut request = request(false, DownloadFormat::Video);
+        request.url = "https://cdn.example.org/proxy/m3u8?d=redacted".to_owned();
+        request.media_url = true;
+        let args = build_args(&request);
+        assert!(args.windows(2).any(|pair| pair[0] == "-f" && pair[1] == "bv*+ba/b"));
+        assert!(args.iter().any(|arg| arg == "--hls-use-mpegts"));
+        assert!(!args.iter().any(|arg| arg == "--merge-output-format"));
+    }
+
+    #[test]
+    fn normal_video_keeps_existing_mp4_format_selection() {
+        let args = build_args(&request(false, DownloadFormat::Video));
+        assert!(args.windows(2).any(|pair| pair[0] == "-f" && pair[1].contains("[ext=mp4]")));
+        assert!(args.windows(2).any(|pair| pair[0] == "--merge-output-format" && pair[1] == "mp4"));
+        assert!(!args.iter().any(|arg| arg == "--hls-use-mpegts"));
+    }
+
+    #[test]
+    fn external_media_resolution_limits_are_preserved_without_container_filtering() {
+        let mut request = request(false, DownloadFormat::Video);
+        request.media_url = true;
+        request.quality = Quality::Up720;
+        let args = build_args(&request);
+        assert!(args.windows(2).any(|pair| pair[0] == "-f" && pair[1] == "bv*[height<=720]+ba/b[height<=720]"));
+    }
+
+    #[test]
     fn audio_playlist_keeps_mp3_conversion_options() {
         let args = build_args(&request(true, DownloadFormat::Audio));
         for expected in ["-x", "--audio-format", "mp3", "--no-keep-video", "--yes-playlist"] {
             assert!(args.iter().any(|arg| arg == expected));
         }
+    }
+
+    #[test]
+    fn forwards_referer_and_origin_headers_when_supplied() {
+        let args = build_args(&request(false, DownloadFormat::Video));
+        assert!(args.windows(2).any(|pair| pair[0] == "--referer" && pair[1].starts_with("https://anisrc.com/")));
+        assert!(args.windows(2).any(|pair| pair[0] == "--add-headers" && pair[1] == "Origin: https://anisrc.com"));
     }
 
     #[test]

@@ -49,6 +49,9 @@ pub struct DownloadApp {
     pub last_completed_folder: Option<String>,
     /// Restore the app's previous folder after a one-off folder selected in the extension.
     pending_extension_folder_restore: Option<(String, bool)>,
+    pending_extension_referer: Option<String>,
+    pending_extension_origin: Option<String>,
+    pending_extension_media_url: Option<String>,
     pub auto_start_from_browser: bool,
     pub keep_in_tray: bool,
     pub extension_listening: bool,
@@ -128,6 +131,9 @@ impl DownloadApp {
             playlist_prompt: None,
             last_completed_folder: None,
             pending_extension_folder_restore: None,
+            pending_extension_referer: None,
+            pending_extension_origin: None,
+            pending_extension_media_url: None,
             auto_start_from_browser: true,
             keep_in_tray: true,
             extension_listening,
@@ -287,6 +293,10 @@ impl DownloadApp {
             return;
         }
 
+        let is_extension_media_url = self
+            .pending_extension_media_url
+            .take()
+            .is_some_and(|pending_url| pending_url == url);
         let request = Request {
             url: url.clone(),
             playlist,
@@ -295,6 +305,9 @@ impl DownloadApp {
             cookies: self.cookies,
             cookies_file: self.cookies_file.clone(),
             output_folder: self.output_folder.clone(),
+            referer: self.pending_extension_referer.take(),
+            origin: self.pending_extension_origin.take(),
+            media_url: is_extension_media_url,
         };
 
         self.downloading = true;
@@ -380,7 +393,10 @@ impl DownloadApp {
 
         // Links sent by the browser extension.
         while let Ok(incoming) = self.incoming.try_recv() {
+            self.pending_extension_media_url = incoming.media_url.then(|| incoming.url.clone());
             self.url = incoming.url;
+            self.pending_extension_referer = incoming.referer;
+            self.pending_extension_origin = incoming.origin;
             // Format and quality chosen in the extension popup stay as the app's current choices.
             if let Some(format) = incoming.format {
                 self.format = format;

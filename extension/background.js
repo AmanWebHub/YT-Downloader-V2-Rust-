@@ -1,10 +1,111 @@
 importScripts("app.js");
 
+// Capture playlist request URLs as the page/player requests them. Resource Timing can omit
+// cross-origin entries, especially inside embedded player frames; webRequest sees the request
+// before that page-level visibility restriction applies. Only manifest-looking URLs are kept.
+const recentPlaylistsByTab = new Map();
+const PLAYLIST_TTL_MS = 10 * 60 * 1000;
+const MAX_PLAYLISTS_PER_TAB = 30;
+
+// Subtitle playlists are valid HLS manifests too, but they are not downloadable video.
+// Keep them out of both network capture and page-level Resource Timing discovery.
+function isSubtitlePlaylistUrl(value) {
+  if (typeof value !== "string") return false;
+  try {
+    const url = new URL(value);
+    const path = url.pathname.toLowerCase();
+    const segments = path.split("/").filter(Boolean);
+    return segments.some((part) => /^(?:subs?|subtitles?|captions?)$/i.test(part)) ||
+      /(?:^|[-_.])(?:subtitle|caption)(?:[-_.]|$)/i.test(segments.at(-1) || "") ||
+      /(?:^|[?&])(?:type|kind|track)=subtitle(?:&|$)/i.test(url.search);
+  } catch {
+    return false;
+  }
+}
+
+// Higher scores mean a stronger likelihood that the URL is the main video manifest.
+// The AniSrc-style /proxy/m3u8?d=... route is deliberately ranked above generic playlists.
+function getPlaylistPriority(value) {
+  if (typeof value !== "string" || !/^https:\/\//i.test(value) || isSubtitlePlaylistUrl(value)) return 0;
+  try {
+    const url = new URL(value);
+    const path = url.pathname.toLowerCase();
+    if (/\.mpd$/i.test(path) || /\/(?:proxy\/)?mpd(?:\/|$)/i.test(path)) {
+      return /\/proxy\/mpd(?:\/|$)/i.test(path) ? 280 : 190;
+    }
+    if (/\.m3u8$/i.test(path) || /\/(?:proxy\/)?m3u8(?:\/|$)/i.test(path)) {
+      if (/\/proxy\/m3u8(?:\/|$)/i.test(path)) return 400;
+      if (/(?:^|\/)(?:master|index|playlist)(?:[-_.][^/]*)?\.m3u8$/i.test(path)) return 320;
+      return 210;
+    }
+  } catch {}
+  return 0;
+}
+
+function isPlaylistRequestUrl(value) {
+  return getPlaylistPriority(value) > 0;
+}
+
+if (chrome.webRequest && chrome.webRequest.onBeforeRequest) {
+  chrome.webRequest.onBeforeRequest.addListener((details) => {
+    if (!Number.isInteger(details.tabId) || details.tabId < 0 || !isPlaylistRequestUrl(details.url)) return;
+    const now = Date.now();
+    const previous = (recentPlaylistsByTab.get(details.tabId) || [])
+      .filter((item) => now - item.seenAt < PLAYLIST_TTL_MS);
+    const referer = details.documentUrl || details.initiator || "";
+    // Refresh duplicate requests rather than accumulating repeated entries.
+    const next = previous.filter((item) => item.url !== details.url);
+    next.unshift({
+      url: details.url,
+      referer: /^https:\/\//i.test(referer) ? referer : "",
+      frameId: details.frameId,
+      priority: getPlaylistPriority(details.url),
+      seenAt: now,
+    });
+    const bounded = next.slice(0, MAX_PLAYLISTS_PER_TAB);
+    recentPlaylistsByTab.set(details.tabId, bounded);
+    // session storage survives service-worker suspension but is cleared when the browser session ends.
+    if (chrome.storage && chrome.storage.session) {
+      chrome.storage.session.set({ [`playlist_tab_${details.tabId}`]: bounded }).catch(() => {});
+    }
+  }, { urls: ["<all_urls>"] });
+}
+
+chrome.tabs && chrome.tabs.onRemoved && chrome.tabs.onRemoved.addListener((tabId) => {
+  recentPlaylistsByTab.delete(tabId);
+  if (chrome.storage && chrome.storage.session) {
+    chrome.storage.session.remove(`playlist_tab_${tabId}`).catch(() => {});
+  }
+});
+
 chrome.runtime.onInstalled.addListener(() => {
-  chrome.contextMenus.create({
-    id: "ytdownloader-send",
-    title: "Download with YTDownloader",
-    contexts: ["page", "link"],
+  // Rebuild the menu to avoid duplicate IDs when upgrading an existing installation.
+  chrome.contextMenus.removeAll(() => {
+    // Page/link action keeps the existing supported-site workflow (including YouTube playlists).
+    chrome.contextMenus.create({
+      id: "ytdownloader-send",
+      title: "Download with YTDownloader",
+      contexts: ["page", "link"],
+    });
+
+    // Video actions target the HTML5 video under the pointer, including ordinary websites.
+    chrome.contextMenus.create({
+      id: "ytdownloader-video-parent",
+      title: "YTDownloader",
+      contexts: ["video"],
+    });
+    chrome.contextMenus.create({
+      id: "ytdownloader-video-mp4",
+      parentId: "ytdownloader-video-parent",
+      title: "Download Video",
+      contexts: ["video"],
+    });
+    chrome.contextMenus.create({
+      id: "ytdownloader-video-mp3",
+      parentId: "ytdownloader-video-parent",
+      title: "Download as MP3",
+      contexts: ["video"],
+    });
   });
 });
 
@@ -14,15 +115,197 @@ async function flashBadge(text, color) {
   setTimeout(() => chrome.action.setBadgeText({ text: "" }), 2500);
 }
 
-chrome.contextMenus.onClicked.addListener(async (info) => {
-  const link = info.linkUrl || info.pageUrl;
-  if (!isSupportedUrl(link)) {
-    await flashBadge("!", "#d93025");
-    return;
+function isHttpUrl(value) {
+  return typeof value === "string" && /^https?:\/\//i.test(value);
+}
+
+// Runs in the frame containing the clicked video. It deliberately reads only the current
+// document's media elements and Resource Timing entries; it does not inspect unrelated tabs.
+function discoverPageMedia() {
+  const isPageHttpUrl = (value) => typeof value === "string" && /^https?:\/\//i.test(value);
+  const candidates = [];
+  const seen = new Set();
+  const isSubtitlePlaylist = (value) => {
+    try {
+      const parsed = new URL(value);
+      const parts = parsed.pathname.toLowerCase().split("/").filter(Boolean);
+      return parts.some((part) => /^(?:subs?|subtitles?|captions?)$/i.test(part)) ||
+        /(?:^|[-_.])(?:subtitle|caption)(?:[-_.]|$)/i.test(parts.at(-1) || "") ||
+        /(?:^|[?&])(?:type|kind|track)=subtitle(?:&|$)/i.test(parsed.search);
+    } catch { return false; }
+  };
+  const add = (url, kind, score, source) => {
+    if (!url || typeof url !== "string" || !/^https?:\/\//i.test(url) || seen.has(url) ||
+        isSubtitlePlaylist(url)) return;
+    seen.add(url);
+    candidates.push({ url, kind, score, source });
+  };
+
+  const videos = Array.from(document.querySelectorAll("video"));
+  const visibleVideos = videos.map((video, index) => {
+    const rect = video.getBoundingClientRect();
+    const visible = rect.width > 0 && rect.height > 0;
+    const area = visible ? rect.width * rect.height : 0;
+    const playing = !video.paused && !video.ended;
+    return { video, index, area, playing };
+  }).sort((a, b) => Number(b.playing) - Number(a.playing) || b.area - a.area);
+
+  for (const [rank, item] of visibleVideos.entries()) {
+    const video = item.video;
+    // currentSrc is the browser's resolved source and is usually the best direct candidate.
+    add(video.currentSrc, "video", 120 - rank, "video.currentSrc");
+    add(video.src, "video", 110 - rank, "video.src");
+    for (const source of Array.from(video.querySelectorAll("source"))) {
+      add(source.src, "video", 100 - rank, "source.src");
+    }
   }
+
+  // HLS/DASH players often expose a blob: URL on the <video> element while the real
+  // manifest is visible in the frame's Resource Timing buffer.
+  let resources = [];
   try {
-    // The context-menu action means "this item". The popup is where users can
-    // explicitly choose an entire playlist when a video belongs to one.
+    resources = performance.getEntriesByType("resource");
+  } catch {}
+
+  for (const entry of resources) {
+    const url = entry.name || "";
+    if (!isPageHttpUrl(url)) continue;
+    const lower = url.toLowerCase();
+    const mime = String(entry.initiatorType || "").toLowerCase();
+    let score = 0;
+    let kind = "media";
+    // Some custom players proxy HLS manifests through paths such as /proxy/m3u8?d=...
+    // and disguise MPEG-TS segments with names like /proxy/segment/v.jpg. Match the
+    // manifest route explicitly; never mistake the disguised segment for the playlist.
+    if (/\.m3u8(?:$|[?#])/i.test(lower) || /\/(?:proxy\/)?m3u8(?:\/|$|[?#])/i.test(lower)) {
+      score = 160;
+      kind = "hls";
+    } else if (/\.mpd(?:$|[?#])/i.test(lower) || /\/(?:proxy\/)?mpd(?:\/|$|[?#])/i.test(lower)) {
+      score = 145;
+      kind = "dash";
+    } else if (/\/proxy\/segment\//i.test(lower) || /\.(?:ts|m4s|cmfv|cmfa)(?:$|[?#])/i.test(lower)) {
+      score = 15;
+      kind = "segment";
+    } else if (/\.(?:mp4|m4v|webm|mov|mp3|m4a|aac|ogg|ogv)(?:$|[?#])/i.test(lower)) {
+      score = 70;
+      kind = "media";
+    } else if (mime === "video" || mime === "audio") {
+      score = 50;
+      kind = "media";
+    }
+    if (score) add(url, kind, score, "performance.resource");
+  }
+
+  candidates.sort((a, b) => b.score - a.score);
+  return {
+    pageUrl: location.href,
+    candidates: candidates.slice(0, 12),
+    videoCount: videos.length,
+  };
+}
+
+async function discoverMediaInFrame(tabId, frameId) {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [frameId] },
+      func: discoverPageMedia,
+    });
+    return results && results[0] && results[0].result ? results[0].result : null;
+  } catch {
+    // Some protected/extension frames cannot be injected into. Keep the old URL fallback.
+    return null;
+  }
+}
+
+function chooseMediaCandidate(discovery, contextSource) {
+  const candidates = discovery && Array.isArray(discovery.candidates) ? discovery.candidates : [];
+  const isManifest = (item) => item && (item.kind === "hls" || item.kind === "dash") &&
+    !isSubtitlePlaylistUrl(item.url);
+  const isSegment = (value) => /\/proxy\/segment\//i.test(value || "") || /\.(?:ts|m4s|cmfv|cmfa)(?:$|[?#])/i.test(value || "");
+
+  // A player may expose the currently buffered TS segment as context-menu srcUrl.
+  // Prefer the playlist discovered in Resource Timing so yt-dlp can assemble the full title.
+  const manifest = candidates.find(isManifest);
+  if (manifest) return manifest;
+
+  if (isHttpUrl(contextSource)) {
+    const exact = candidates.find((item) => item.url === contextSource);
+    if (exact && !isSegment(exact.url)) return exact;
+    // Do not send a single disguised TS segment when no manifest was discovered.
+    if (!isSegment(contextSource)) {
+      return { url: contextSource, kind: "media", source: "context-menu", score: 130 };
+    }
+  }
+  return candidates.find((item) => !isSegment(item.url)) || candidates[0] || null;
+}
+
+async function getRecentPlaylist(tabId, frameId) {
+  const now = Date.now();
+  let items = recentPlaylistsByTab.get(tabId) || [];
+  if (!items.length && chrome.storage && chrome.storage.session) {
+    try {
+      const stored = await chrome.storage.session.get(`playlist_tab_${tabId}`);
+      items = stored[`playlist_tab_${tabId}`] || [];
+    } catch {}
+  }
+  // Reclassify stored entries too, so stale v1.6 session data cannot select subtitle tracks.
+  items = items
+    .filter((item) => item && typeof item.url === "string" && now - item.seenAt < PLAYLIST_TTL_MS)
+    .map((item) => ({ ...item, priority: getPlaylistPriority(item.url) }))
+    .filter((item) => item.priority > 0);
+  recentPlaylistsByTab.set(tabId, items);
+
+  // Prefer a valid playlist from the clicked frame. Within that frame, rank the likely
+  // master/video manifest above subtitle-like or generic playlist requests, then use recency.
+  const frameItems = items.filter((item) => item.frameId === frameId);
+  const pool = frameItems.length ? frameItems : items;
+  pool.sort((a, b) => b.priority - a.priority || b.seenAt - a.seenAt);
+  return pool[0] || null;
+}
+
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  try {
+    if (info.menuItemId === "ytdownloader-video-mp4" || info.menuItemId === "ytdownloader-video-mp3") {
+      const format = info.menuItemId === "ytdownloader-video-mp3" ? "audio" : "video";
+      const frameId = Number.isInteger(info.frameId) ? info.frameId : 0;
+      const discovery = tab && Number.isInteger(tab.id)
+        ? await discoverMediaInFrame(tab.id, frameId)
+        : null;
+      const observedPlaylist = tab && Number.isInteger(tab.id)
+        ? await getRecentPlaylist(tab.id, frameId)
+        : null;
+      const candidate = observedPlaylist
+        ? { url: observedPlaylist.url, kind: /\.mpd(?:$|[?#])/i.test(observedPlaylist.url) || /\/mpd(?:\/|$|[?#])/i.test(observedPlaylist.url) ? "dash" : "hls", source: "webRequest", score: observedPlaylist.priority || 200 }
+        : chooseMediaCandidate(discovery, info.srcUrl || "");
+      // If the player hides its stream (or an embedded frame cannot be inspected), retain the
+      // best page URL fallback. Network-observed manifests take priority over page-level timing.
+      const fallbackPage = (observedPlaylist && observedPlaylist.referer) ||
+        (discovery && discovery.pageUrl) || info.frameUrl || info.pageUrl || "";
+      const targetUrl = candidate ? candidate.url : fallbackPage;
+      if (!isHttpUrl(targetUrl)) {
+        await flashBadge("!", "#d93025");
+        return;
+      }
+
+      // Pass the page's Referer and Origin: some HLS proxy endpoints validate both headers.
+      // The desktop bridge validates these fields and only accepts requests from this extension ID.
+      let referer = fallbackPage;
+      let origin = "";
+      try {
+        const page = new URL(fallbackPage);
+        if (page.protocol === "https:") origin = page.origin;
+      } catch {}
+      await sendToApp(targetUrl, { format, media_url: true, referer, origin });
+      await flashBadge("OK", "#1e8e3e");
+      return;
+    }
+
+    const link = info.linkUrl || info.pageUrl;
+    if (!isSupportedUrl(link)) {
+      await flashBadge("!", "#d93025");
+      return;
+    }
+    // Existing page/link workflow and explicit playlist selection remain unchanged.
     await sendToApp(prepareYouTubeDownloadUrl(link, "video"));
     await flashBadge("OK", "#1e8e3e");
   } catch {

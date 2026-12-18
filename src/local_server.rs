@@ -24,7 +24,7 @@ pub const PORT: u16 = 47653;
 
 /// Bumped when the extension needs something new from the app. The popup compares it with its own
 /// number and tells the user when the running app is out of date.
-const API_VERSION: u32 = 4;
+const API_VERSION: u32 = 6;
 
 /// Origins allowed to talk to the app. Add the Chrome Web Store ID here if you ever publish the extension.
 const ALLOWED_ORIGINS: [&str; 1] = ["chrome-extension://aeafojgppecfanlbjiokfeecekcmddfb"];
@@ -78,6 +78,9 @@ pub struct Incoming {
     pub format: Option<DownloadFormat>,
     pub quality: Option<Quality>,
     pub folder: Option<String>,
+    pub referer: Option<String>,
+    pub origin: Option<String>,
+    pub media_url: bool,
 }
 
 /// A folder chosen in the Windows folder window, with the video it was chosen for. The popup closes
@@ -333,6 +336,9 @@ fn parse_download(body: &str) -> Result<Incoming, &'static str> {
                 format: None,
                 quality: None,
                 folder: None,
+                referer: None,
+                origin: None,
+                media_url: false,
             })
         } else {
             Err(BAD_LINK)
@@ -341,7 +347,15 @@ fn parse_download(body: &str) -> Result<Incoming, &'static str> {
 
     let value: Value = serde_json::from_str(body).map_err(|_| "Could not read the request.")?;
     let url = value.get("url").and_then(Value::as_str).unwrap_or("").trim();
-    if !is_allowed_link(url) {
+    let is_media_url = match value.get("media_url") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err("Invalid options."),
+    };
+    // Normal page/link requests remain restricted to the known yt-dlp site list.
+    // The extension's explicit video context-menu action may submit an HTTPS media
+    // URL hosted on a CDN/domain that is not itself a supported website.
+    if !(is_allowed_link(url) || (is_media_url && is_valid_external_https_url(url))) {
         return Err(BAD_LINK);
     }
     let format = text_field(&value, "format")?
@@ -358,12 +372,27 @@ fn parse_download(body: &str) -> Result<Incoming, &'static str> {
                 .ok_or("That folder is not valid. Use a full path such as D:\\Videos.")?,
         ),
     };
+    let referer = text_field(&value, "referer")?
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| {
+            if is_valid_external_https_url(value) { Ok(value.to_owned()) }
+            else { Err("Invalid Referer URL.") }
+        }).transpose()?;
+    let origin = text_field(&value, "origin")?
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| {
+            if is_valid_https_origin(value) { Ok(value.to_owned()) }
+            else { Err("Invalid Origin URL.") }
+        }).transpose()?;
 
     Ok(Incoming {
         url: url.to_owned(),
         format,
         quality,
         folder,
+        referer,
+        origin,
+        media_url: is_media_url,
     })
 }
 
@@ -434,6 +463,73 @@ fn is_allowed_link(url: &str) -> bool {
         .any(|allowed| host == *allowed || host.ends_with(&format!(".{allowed}")))
 }
 
+
+/// Accepts an HTTPS media/page URL supplied by the extension's explicit video context menu.
+/// The extension origin is still checked before this parser is reached.
+fn is_valid_external_https_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.len() > 2048
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+
+    // Handle bracketed IPv6 authorities as well as ordinary host:port authorities.
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, _)) = bracketed.split_once(']') else {
+            return false;
+        };
+        host
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    if host.is_empty()
+        || host.eq_ignore_ascii_case("localhost")
+        || host.to_ascii_lowercase().ends_with(".localhost")
+        || host.to_ascii_lowercase().ends_with(".local")
+    {
+        return false;
+    }
+
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            let octets = ip.octets();
+            let link_local = octets[0] == 169 && octets[1] == 254;
+            !(ip.is_loopback()
+                || ip.is_private()
+                || ip.is_unspecified()
+                || ip == std::net::Ipv4Addr::BROADCAST
+                || link_local)
+        }
+        Ok(std::net::IpAddr::V6(ip)) => {
+            let octets = ip.octets();
+            let unique_local = (octets[0] & 0xfe) == 0xfc;
+            let link_local = octets[0] == 0xfe && (octets[1] & 0xc0) == 0x80;
+            !(ip.is_loopback() || ip.is_unspecified() || unique_local || link_local)
+        }
+        Err(_) => true,
+    }
+}
+
+fn is_valid_https_origin(value: &str) -> bool {
+    if !value.starts_with("https://") || value.len() > 512
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    // An Origin is only scheme + authority: no path, query, fragment, or userinfo.
+    let Some(authority) = value.strip_prefix("https://") else { return false; };
+    !authority.is_empty() && !authority.contains(['/', '?', '#', '@'])
+        && is_valid_external_https_url(value)
+}
+
 fn header_value(request: &Request, name: &str) -> Option<String> {
     request
         .headers()
@@ -463,4 +559,42 @@ fn respond(request: Request, status: u16, body: &str, cors_origin: Option<&str>)
             .with_header(header("Access-Control-Max-Age", "600"));
     }
     let _ = request.respond(response);
+}
+
+
+#[cfg(test)]
+mod external_media_url_tests {
+    use super::is_valid_external_https_url;
+
+    #[test]
+    fn accepts_public_https_media_urls_on_unlisted_domains() {
+        assert!(is_valid_external_https_url("https://cdn.example.org/video.mp4"));
+        assert!(is_valid_external_https_url("https://media.example.org/stream.m3u8?token=abc"));
+    }
+
+    #[test]
+    fn rejects_non_https_and_local_addresses() {
+        assert!(!is_valid_external_https_url("http://cdn.example.org/video.mp4"));
+        assert!(!is_valid_external_https_url("file:///C:/video.mp4"));
+        assert!(!is_valid_external_https_url("https://localhost/video.mp4"));
+        assert!(!is_valid_external_https_url("https://127.0.0.1/video.mp4"));
+        assert!(!is_valid_external_https_url("https://192.168.1.20/video.mp4"));
+        assert!(!is_valid_external_https_url("https://[::1]/video.mp4"));
+        assert!(!is_valid_external_https_url("https://user@example.org/video.mp4"));
+    }
+}
+
+#[cfg(test)]
+mod download_url_validation_tests {
+    use super::parse_download;
+
+    #[test]
+    fn unlisted_https_media_url_requires_media_flag() {
+        let parsed = parse_download(r#"{"url":"https://cdn.example.org/movie.mp4","media_url":true,"format":"video","referer":"https://anisrc.com/anilist/21/1180/sub?autoplay=1","origin":"https://anisrc.com"}"#).unwrap();
+        assert!(parsed.media_url);
+        assert!(!parse_download(r#"{"url":"https://www.youtube.com/watch?v=abc"}"#).unwrap().media_url);
+        assert!(parse_download(r#"{"url":"https://cdn.example.org/movie.mp4","format":"video"}"#).is_err());
+        assert!(parse_download(r#"{"url":"https://cdn.example.org/movie.m3u8","media_url":true,"referer":"javascript:alert(1)"}"#).is_err());
+        assert!(parse_download(r#"{"url":"https://cdn.example.org/movie.m3u8","media_url":true,"origin":"https://anisrc.com/path"}"#).is_err());
+    }
 }

@@ -76,7 +76,7 @@ async function isAppRunning() {
 }
 
 // The newest app version this extension is written for (see API_VERSION in src/local_server.rs).
-var EXPECTED_API = 4;
+var EXPECTED_API = 6;
 
 // What the app currently has selected. Resolves with { data } or { error }.
 // data: { format, quality, defaults: {video, audio}, picked, picked_for } where `picked` is a folder

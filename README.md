@@ -1,0 +1,47 @@
+# YTDownloader V2 Rust
+
+## Browser extension 1.6.0
+
+The extension adds a **YTDownloader** submenu when you right-click an HTML5 video. Version 1.6.0 observes HLS/DASH manifest requests, including proxied routes such as `/proxy/m3u8?d=...`, and prioritizes them over individual buffered segments. It forwards the page Referer and HTTPS Origin to yt-dlp through desktop bridge API v6.
+
+The desktop app already supports API v6; no desktop rebuild is required for this extension-only update. The browser extension keeps the existing extension ID and localhost bridge port.
+
+## Testing
+
+Run from this project directory:
+
+```powershell
+cargo fmt --check
+cargo test
+cargo run
+```
+
+Then reload the unpacked `extension` folder in Chrome/Edge and confirm version 1.6.0. Test an ordinary HTML5 video and an HLS site whose manifest request is observed by the extension.
+
+## Limitations
+
+The extension can only discover URLs exposed to the page/frame. Some sites require cookies, custom authorization, or player-specific decryption logic. DRM-protected streams are not supported.
+
+`repomix-output.xml` is the prior reference snapshot and has not been regenerated; source files in this archive are authoritative.
+
+
+## Browser extension 1.6.0 – network-observed playlist discovery
+
+The extension now observes HTTPS requests for HLS (`.m3u8`, including proxied routes such as
+`/proxy/m3u8?d=...`) and DASH (`.mpd`) manifests. This supplements page-level Resource Timing
+inspection, which can omit cross-origin player requests. The latest matching playlist is kept
+in extension session storage per tab for up to 10 minutes and preferred when the user right-clicks
+a video. Playlist URLs are not written to extension storage.
+
+This capability requires the `webRequest` permission and `<all_urls>` host access so it can
+observe manifests on arbitrary websites and their CDN domains. Chrome/Edge will display a
+broader permission warning. It does not use `webRequestBlocking` and does not modify or block
+requests. The extension continues to send only the selected playlist URL plus Referer/Origin to
+the local YTDownloader bridge.
+
+The desktop API remains version 6; no Rust desktop rebuild is required for this extension-only
+change. The desktop app already accepts the `media_url`, `referer`, and `origin` fields.
+
+## External media and HLS support (extension v1.8.0)
+
+Browser-extension media URLs are handled separately from ordinary website URLs. For these direct media/manifest downloads, yt-dlp is allowed to select the available container and codecs (`bv*+ba/b`) instead of being restricted to MP4/M4A. HLS downloads use MPEG-TS segment handling and are not forcibly remuxed to MP4, so MPEG-TS sources can remain in their native container. Ordinary website downloads retain the existing MP4-focused quality selectors.
