@@ -140,3 +140,56 @@ async function sendToApp(link, options = {}) {
     throw new Error(message);
   }
 }
+
+// YouTube playlist helpers. For a video URL carrying a `list` parameter, the popup can
+// explicitly choose the individual video or normalize the URL to a playlist-only URL.
+function youtubePlaylistInfo(value) {
+  try {
+    const url = new URL(value);
+    const host = url.hostname.toLowerCase();
+    if (!(host === "youtube.com" || host.endsWith(".youtube.com") || host === "youtu.be")) {
+      return { isYouTube: false, hasPlaylist: false, hasVideo: false, playlistId: "" };
+    }
+
+    const playlistId = url.searchParams.get("list") || "";
+    const parts = url.pathname.split("/").filter(Boolean);
+    const hasVideo =
+      (host === "youtu.be" && !!parts[0]) ||
+      (!!url.searchParams.get("v")) ||
+      (["shorts", "live", "embed", "v"].includes(parts[0]) && !!parts[1]);
+
+    return {
+      isYouTube: true,
+      hasPlaylist: !!playlistId,
+      hasVideo,
+      playlistId,
+      isVideoWithPlaylist: !!playlistId && hasVideo,
+      isPlaylistOnly: !!playlistId && !hasVideo,
+    };
+  } catch {
+    return { isYouTube: false, hasPlaylist: false, hasVideo: false, playlistId: "" };
+  }
+}
+
+function youtubeVideoOnlyUrl(value) {
+  const url = new URL(value);
+  url.searchParams.delete("list");
+  url.searchParams.delete("index");
+  url.searchParams.delete("start_radio");
+  return url.toString();
+}
+
+function youtubePlaylistOnlyUrl(value) {
+  const info = youtubePlaylistInfo(value);
+  if (!info.playlistId) return value;
+  const url = new URL("https://www.youtube.com/playlist");
+  url.searchParams.set("list", info.playlistId);
+  return url.toString();
+}
+
+function prepareYouTubeDownloadUrl(value, mode = "video") {
+  const info = youtubePlaylistInfo(value);
+  if (!info.isYouTube || !info.hasPlaylist) return value;
+  if (info.isPlaylistOnly) return youtubePlaylistOnlyUrl(value);
+  return mode === "playlist" ? youtubePlaylistOnlyUrl(value) : youtubeVideoOnlyUrl(value);
+}

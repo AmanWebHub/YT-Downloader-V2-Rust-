@@ -43,6 +43,12 @@ pub struct DownloadApp {
     pub cookies: CookieBrowser,
     pub cookies_file: String,
     pub playlist: bool,
+    /// URL awaiting the user's choice when it contains both a video and playlist ID.
+    playlist_prompt: Option<String>,
+    /// Folder of the most recently completed download, used by the Open Folder action.
+    pub last_completed_folder: Option<String>,
+    /// Restore the app's previous folder after a one-off folder selected in the extension.
+    pending_extension_folder_restore: Option<(String, bool)>,
     pub auto_start_from_browser: bool,
     pub keep_in_tray: bool,
     pub extension_listening: bool,
@@ -119,6 +125,9 @@ impl DownloadApp {
             cookies: CookieBrowser::Off,
             cookies_file: String::new(),
             playlist: false,
+            playlist_prompt: None,
+            last_completed_folder: None,
+            pending_extension_folder_restore: None,
             auto_start_from_browser: true,
             keep_in_tray: true,
             extension_listening,
@@ -217,6 +226,45 @@ impl DownloadApp {
 
     pub fn start_download(&mut self, ctx: &egui::Context) {
         let url = self.url.trim().to_owned();
+        if self.playlist && is_video_with_playlist(&url) {
+            self.playlist_prompt = Some(url);
+            return;
+        }
+        // A URL that is itself a playlist is unambiguous, so download it as a playlist
+        // even if the optional video+playlist behavior is disabled.
+        let playlist = self.playlist || is_pure_playlist_url(&url);
+        self.start_download_mode(ctx, playlist);
+    }
+
+    /// Called by the playlist-choice dialog. The selected mode is attached to this one request;
+    /// the user's checkbox preference is not changed.
+    pub fn choose_playlist_mode(&mut self, ctx: &egui::Context, download_playlist: bool) {
+        let Some(url) = self.playlist_prompt.take() else {
+            return;
+        };
+        self.url = url;
+        self.start_download_mode(ctx, download_playlist);
+        self.restore_extension_folder_if_started();
+    }
+
+    pub fn cancel_playlist_prompt(&mut self) {
+        self.playlist_prompt = None;
+        if let Some((folder, was_custom)) = self.pending_extension_folder_restore.take() {
+            self.folder_is_custom = was_custom;
+            self.output_folder = if was_custom {
+                folder
+            } else {
+                self.default_folder(self.format)
+            };
+        }
+    }
+
+    pub fn playlist_prompt_url(&self) -> Option<&str> {
+        self.playlist_prompt.as_deref()
+    }
+
+    fn start_download_mode(&mut self, ctx: &egui::Context, playlist: bool) {
+        let url = self.url.trim().to_owned();
         if url.is_empty() {
             self.set_status(Tone::Error, "Enter a video link first.");
             return;
@@ -241,7 +289,7 @@ impl DownloadApp {
 
         let request = Request {
             url: url.clone(),
-            playlist: self.playlist,
+            playlist,
             format: self.format,
             quality: self.quality,
             cookies: self.cookies,
@@ -251,7 +299,8 @@ impl DownloadApp {
 
         self.downloading = true;
         self.progress = None;
-        self.set_status(Tone::Info, "Starting download…");
+        self.last_completed_folder = None;
+        self.set_status(Tone::Info, if playlist { "Starting playlist download…" } else { "Starting download…" });
         self.records.insert(
             0,
             DownloadRecord {
@@ -261,6 +310,36 @@ impl DownloadApp {
             },
         );
         downloader::spawn(request, self.sender.clone(), ctx.clone());
+    }
+
+    fn restore_extension_folder_if_started(&mut self) {
+        // Keep the one-off folder while a playlist-choice dialog is pending. Otherwise restore
+        // the app's previous folder after the request has been started or rejected by validation.
+        if self.downloading || self.playlist_prompt.is_none() {
+            if let Some((folder, was_custom)) = self.pending_extension_folder_restore.take() {
+                self.folder_is_custom = was_custom;
+                self.output_folder = if was_custom {
+                    folder
+                } else {
+                    self.default_folder(self.format)
+                };
+            }
+        }
+    }
+
+    pub fn open_last_completed_folder(&self) {
+        let Some(folder) = self.last_completed_folder.as_deref() else {
+            return;
+        };
+        #[cfg(target_os = "windows")]
+        let result = std::process::Command::new("explorer.exe").arg(folder).spawn();
+        #[cfg(target_os = "macos")]
+        let result = std::process::Command::new("open").arg(folder).spawn();
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        let result = std::process::Command::new("xdg-open").arg(folder).spawn();
+        if let Err(error) = result {
+            eprintln!("Could not open download folder: {error}");
+        }
     }
 
     fn poll_messages(&mut self, ctx: &egui::Context) {
@@ -275,9 +354,10 @@ impl DownloadApp {
                     }
                     self.set_status(Tone::Info, text);
                 }
-                Message::Done { ok, text } => {
+                Message::Done { ok, text, output_folder } => {
                     self.downloading = false;
                     self.progress = None;
+                    self.last_completed_folder = if ok { output_folder } else { None };
                     if let Some(record) = self.records.first_mut() {
                         record.detail = text.clone();
                         record.state = if ok { RecordState::Done } else { RecordState::Failed };
@@ -320,16 +400,11 @@ impl DownloadApp {
                 self.folder_format = self.format;
             }
             if self.auto_start_from_browser && !self.downloading {
-                self.start_download(ctx);
-                if folder_chosen && self.downloading {
-                    let (folder, was_custom) = previous_folder;
-                    self.folder_is_custom = was_custom;
-                    self.output_folder = if was_custom {
-                        folder
-                    } else {
-                        self.default_folder(self.format)
-                    };
+                if folder_chosen {
+                    self.pending_extension_folder_restore = Some(previous_folder);
                 }
+                self.start_download(ctx);
+                self.restore_extension_folder_if_started();
             } else if self.downloading {
                 self.set_status(
                     Tone::Info,
@@ -388,6 +463,65 @@ impl eframe::App for DownloadApp {
     }
 }
 
+fn is_youtube_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("youtube.com/") || lower.contains("youtu.be/")
+}
+
+fn youtube_url_has_video_path(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    ["youtu.be/", "/shorts/", "/live/", "/embed/", "/v/"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+/// Detects a playlist-only YouTube URL. It is unambiguous and always downloads as a playlist.
+fn is_pure_playlist_url(url: &str) -> bool {
+    if !is_youtube_url(url) {
+        return false;
+    }
+    let Some((_, query)) = url.split_once('?') else {
+        return false;
+    };
+    let query = query.split('#').next().unwrap_or(query);
+    let mut has_list = false;
+    let mut has_video = false;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match key.to_ascii_lowercase().as_str() {
+            "list" if !value.is_empty() => has_list = true,
+            "v" if !value.is_empty() => has_video = true,
+            _ => {}
+        }
+    }
+    has_list && !has_video && !youtube_url_has_video_path(url)
+}
+
+/// Detects YouTube-style URLs that identify both a specific video and a playlist.
+fn is_video_with_playlist(url: &str) -> bool {
+    if !is_youtube_url(url) {
+        return false;
+    }
+    let Some((_, query)) = url.split_once('?') else {
+        return false;
+    };
+    let query = query.split('#').next().unwrap_or(query);
+    let mut has_list = false;
+    let mut has_video = false;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match key.to_ascii_lowercase().as_str() {
+            "list" if !value.is_empty() => has_list = true,
+            "v" if !value.is_empty() => has_video = true,
+            _ => {}
+        }
+    }
+    if youtube_url_has_video_path(url) {
+        has_video = true;
+    }
+    has_list && has_video
+}
+
 /// Downloads\Video for video, Downloads\Music for audio.
 fn default_folder(downloads: &Path, format: DownloadFormat) -> String {
     let name = match format {
@@ -403,4 +537,36 @@ fn same_path(a: &str, b: &str) -> bool {
         path.replace('/', "\\").trim_end_matches('\\').to_lowercase()
     }
     normal(a) == normal(b)
+}
+
+#[cfg(test)]
+mod playlist_url_tests {
+    use super::{is_pure_playlist_url, is_video_with_playlist};
+
+    #[test]
+    fn detects_youtube_video_with_playlist_parameter() {
+        assert!(is_video_with_playlist(
+            "https://www.youtube.com/watch?v=abc123&list=PL123"
+        ));
+    }
+
+    #[test]
+    fn detects_short_video_with_playlist_parameter() {
+        assert!(is_video_with_playlist("https://youtu.be/abc123?list=PL123"));
+        assert!(is_video_with_playlist(
+            "https://www.youtube.com/shorts/abc123?list=PL123"
+        ));
+    }
+
+    #[test]
+    fn pure_playlist_is_detected_without_ambiguity() {
+        let url = "https://www.youtube.com/playlist?list=PL123";
+        assert!(is_pure_playlist_url(url));
+        assert!(!is_video_with_playlist(url));
+    }
+
+    #[test]
+    fn ordinary_video_does_not_require_ambiguity_dialog() {
+        assert!(!is_video_with_playlist("https://www.youtube.com/watch?v=abc123"));
+    }
 }

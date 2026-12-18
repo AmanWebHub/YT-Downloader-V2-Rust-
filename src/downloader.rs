@@ -143,27 +143,44 @@ pub struct Request {
 
 pub enum Message {
     Progress { text: String, fraction: Option<f32> },
-    Done { ok: bool, text: String },
+    Done {
+        ok: bool,
+        text: String,
+        output_folder: Option<String>,
+    },
 }
 
 /// Starts the download on a background thread. Results arrive through `sender`.
 pub fn spawn(request: Request, sender: Sender<Message>, ctx: egui::Context) {
     thread::spawn(move || {
         let args = build_args(&request);
+        let output_folder = request.output_folder.clone();
         let report = |message: Message| {
             let _ = sender.send(message);
             ctx.request_repaint(); // wake the UI so it picks the message up
         };
         let outcome = run(&args, &report);
+        let outcome = match outcome {
+            Message::Done { ok, text, .. } => Message::Done {
+                ok,
+                text,
+                output_folder: ok.then_some(output_folder),
+            },
+            progress => progress,
+        };
         report(outcome);
     });
 }
 
 fn build_args(request: &Request) -> Vec<String> {
     let mut args = vec![request.url.clone()];
-    if !request.playlist {
-        args.push("--no-playlist".to_owned());
-    }
+    // Be explicit: yt-dlp otherwise infers playlist behavior from the URL. This keeps
+    // single-video downloads stable and makes the user's playlist choice deterministic.
+    args.push(if request.playlist {
+        "--yes-playlist".to_owned()
+    } else {
+        "--no-playlist".to_owned()
+    });
     match request.format {
         DownloadFormat::Video => {
             args.extend(["-f".to_owned(), request.quality.selector().to_owned()]);
@@ -183,17 +200,20 @@ fn build_args(request: &Request) -> Vec<String> {
     } else if let Some(browser) = request.cookies.arg() {
         args.extend(["--cookies-from-browser".to_owned(), browser.to_owned()]);
     }
-    args.extend([
-        "-o".to_owned(),
-        format!(
-            "{}/%(title)s.%(ext)s",
-            // `%` must be doubled so yt-dlp does not read it as part of its output template.
-            request
-                .output_folder
-                .trim_end_matches(['\\', '/'])
-                .replace('%', "%%")
-        ),
-    ]);
+    let output_root = request
+        .output_folder
+        .trim_end_matches(['\\', '/'])
+        .replace('%', "%%");
+    let output_template = if request.playlist {
+        format!("{output_root}/%(playlist_title)s/%(playlist_index)03d - %(title)s.%(ext)s")
+    } else {
+        format!("{output_root}/%(title)s.%(ext)s")
+    };
+    args.extend(["-o".to_owned(), output_template]);
+    if request.playlist {
+        // Keep filenames safe on Windows and consistently identify playlist items.
+        args.push("--windows-filenames".to_owned());
+    }
     args
 }
 
@@ -201,6 +221,7 @@ fn fail(text: impl Into<String>) -> Message {
     Message::Done {
         ok: false,
         text: text.into(),
+        output_folder: None,
     }
 }
 
@@ -265,6 +286,7 @@ fn run(args: &[String], report: &dyn Fn(Message)) -> Message {
         "[info]",
     ];
     let mut last_output = String::new();
+    let mut playlist_item: Option<(usize, usize)> = None;
     if let Some(stdout) = child.stdout.take() {
         for raw in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
             let line = String::from_utf8_lossy(&raw)
@@ -274,9 +296,24 @@ fn run(args: &[String], report: &dyn Fn(Message)) -> Message {
             if line.is_empty() {
                 continue;
             }
-            let fraction = parse_fraction(&line);
-            let relevant =
-                fraction.is_some() || SHOWN_PREFIXES.iter().any(|prefix| line.starts_with(prefix));
+            if let Some((current, total)) = parse_playlist_item(&line) {
+                playlist_item = Some((current, total));
+                let fraction = Some((current.saturating_sub(1) as f32 / total as f32).clamp(0.0, 1.0));
+                report(Message::Progress {
+                    text: format!("Playlist item {current} of {total}"),
+                    fraction,
+                });
+            }
+            let item_fraction = parse_fraction(&line);
+            let fraction = match (item_fraction, playlist_item) {
+                (Some(current_fraction), Some((current, total))) => Some(
+                    (((current.saturating_sub(1) as f32) + current_fraction) / total as f32)
+                        .clamp(0.0, 1.0),
+                ),
+                (fraction, _) => fraction,
+            };
+            let relevant = fraction.is_some()
+                || SHOWN_PREFIXES.iter().any(|prefix| line.starts_with(prefix));
             if relevant {
                 let text: String = line
                     .strip_prefix("[download] ")
@@ -301,7 +338,12 @@ fn run(args: &[String], report: &dyn Fn(Message)) -> Message {
     if status.success() {
         Message::Done {
             ok: true,
-            text: "Download finished successfully.".to_owned(),
+            text: if args.iter().any(|arg| arg == "--yes-playlist") {
+                "Playlist downloaded successfully.".to_owned()
+            } else {
+                "Download finished successfully.".to_owned()
+            },
+            output_folder: None,
         }
     } else {
         let detail = if stderr_text.trim().is_empty() {
@@ -322,6 +364,21 @@ fn run(args: &[String], report: &dyn Fn(Message)) -> Message {
         }
         fail(message)
     }
+}
+
+/// Reads yt-dlp's "Downloading item X of Y" playlist progress marker.
+fn parse_playlist_item(line: &str) -> Option<(usize, usize)> {
+    let marker = "Downloading item ";
+    let rest = line.split_once(marker)?.1;
+    let (current, total) = rest.split_once(" of ")?;
+    let current = current.trim().parse::<usize>().ok()?;
+    let total = total
+        .split_whitespace()
+        .next()?
+        .trim_matches(|ch: char| !ch.is_ascii_digit())
+        .parse::<usize>()
+        .ok()?;
+    (current > 0 && total > 0 && current <= total).then_some((current, total))
 }
 
 /// Reads "[download]  42.0% of ..." and returns 0.42.
@@ -390,4 +447,54 @@ fn new_command<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
     command
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(playlist: bool, format: DownloadFormat) -> Request {
+        Request {
+            url: "https://www.youtube.com/watch?v=video123".to_owned(),
+            playlist,
+            format,
+            quality: Quality::Best,
+            cookies: CookieBrowser::Off,
+            cookies_file: String::new(),
+            output_folder: r"C:\Downloads\Video".to_owned(),
+        }
+    }
+
+    #[test]
+    fn single_video_keeps_no_playlist_and_original_output_layout() {
+        let args = build_args(&request(false, DownloadFormat::Video));
+        assert!(args.iter().any(|arg| arg == "--no-playlist"));
+        assert!(!args.iter().any(|arg| arg == "--yes-playlist"));
+        assert!(args.iter().any(|arg| arg == r"C:\Downloads\Video/%(title)s.%(ext)s"));
+    }
+
+    #[test]
+    fn playlist_uses_explicit_mode_and_playlist_subfolder() {
+        let args = build_args(&request(true, DownloadFormat::Video));
+        assert!(args.iter().any(|arg| arg == "--yes-playlist"));
+        assert!(!args.iter().any(|arg| arg == "--no-playlist"));
+        assert!(args.iter().any(|arg| {
+            arg == r"C:\Downloads\Video/%(playlist_title)s/%(playlist_index)03d - %(title)s.%(ext)s"
+        }));
+        assert!(args.iter().any(|arg| arg == "--windows-filenames"));
+    }
+
+    #[test]
+    fn audio_playlist_keeps_mp3_conversion_options() {
+        let args = build_args(&request(true, DownloadFormat::Audio));
+        for expected in ["-x", "--audio-format", "mp3", "--no-keep-video", "--yes-playlist"] {
+            assert!(args.iter().any(|arg| arg == expected));
+        }
+    }
+
+    #[test]
+    fn parses_playlist_item_progress() {
+        assert_eq!(parse_playlist_item("[download] Downloading item 2 of 12"), Some((2, 12)));
+        assert_eq!(parse_playlist_item("[download] Downloading item 0 of 12"), None);
+    }
 }

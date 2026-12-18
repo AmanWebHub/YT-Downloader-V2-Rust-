@@ -21,7 +21,9 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
     return;
   }
   try {
-    await sendToApp(link);
+    // The context-menu action means "this item". The popup is where users can
+    // explicitly choose an entire playlist when a video belongs to one.
+    await sendToApp(prepareYouTubeDownloadUrl(link, "video"));
     await flashBadge("OK", "#1e8e3e");
   } catch {
     await flashBadge("!", "#d93025");

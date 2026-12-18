@@ -45,6 +45,38 @@ pub fn draw(app: &mut DownloadApp, ctx: &egui::Context) {
                     });
                 });
         });
+
+    // A video URL carrying a playlist ID is ambiguous: let the user decide rather than
+    // silently downloading more videos than they intended.
+    if let Some(url) = app.playlist_prompt_url().map(str::to_owned) {
+        let mut open = true;
+        let mut selected_mode = None;
+        egui::Window::new("Playlist detected")
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_min_width(360.0);
+                ui.label("This link points to a video that belongs to a playlist.");
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new(url).small().color(theme::TEXT_DIM));
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Download this video only").clicked() {
+                        selected_mode = Some(false);
+                    }
+                    if ui.button("Download entire playlist").clicked() {
+                        selected_mode = Some(true);
+                    }
+                });
+            });
+        if let Some(download_playlist) = selected_mode {
+            app.choose_playlist_mode(ctx, download_playlist);
+        } else if !open {
+            app.cancel_playlist_prompt();
+        }
+    }
 }
 
 /// Keeps content at a comfortable width and centres it in wide windows.
