@@ -6,6 +6,9 @@ const sendButton = $("send");
 const message = $("message");
 const qualityRow = $("quality-row");
 const qualitySelect = $("quality");
+const playlistRow = $("playlist-row");
+const playlistVideoButton = $("playlist-video");
+const playlistAllButton = $("playlist-all");
 const folderBox = $("folder-box");
 const browseButton = $("browse");
 const recentSelect = $("recent");
@@ -23,6 +26,8 @@ let customChosen = false;
 let link = ""; // the page the popup was opened on (updated if the tab changes)
 let isUsable = false;
 let onSupportedSite = false;
+let playlistMode = "video"; // video | playlist
+let playlistChoiceAvailable = false;
 
 function say(text, kind = "") {
   message.textContent = text;
@@ -164,12 +169,36 @@ async function browse() {
   browseButton.disabled = false;
 }
 
+function setPlaylistMode(mode) {
+  playlistMode = mode;
+  playlistVideoButton.classList.toggle("on", mode === "video");
+  playlistAllButton.classList.toggle("on", mode === "playlist");
+  updateSendButton();
+}
+
+function updateSendButton() {
+  sendButton.textContent = playlistMode === "playlist" ? "Download entire playlist" : "Download this video";
+  sendButton.disabled = !(isUsable && onSupportedSite && !!folder);
+}
+
 function refreshPage(title) {
   onSupportedSite = isSupportedUrl(link);
-  pageText.textContent = onSupportedSite
-    ? title || link
-    : "Open a video page on a supported site (YouTube, Facebook, Instagram, TikTok, X, Vimeo and more).";
-  sendButton.disabled = !(isUsable && onSupportedSite && !!folder);
+  const playlist = youtubePlaylistInfo(link);
+  playlistChoiceAvailable = !!playlist.isVideoWithPlaylist;
+  playlistRow.hidden = !playlistChoiceAvailable;
+  if (playlist.isPlaylistOnly) {
+    playlistMode = "playlist";
+    playlistRow.hidden = true;
+    pageText.textContent = (title || "YouTube playlist") + " · Playlist";
+  } else {
+    if (!playlistChoiceAvailable) playlistMode = "video";
+    pageText.textContent = onSupportedSite
+      ? title || link
+      : "Open a video page on a supported site (YouTube, Facebook, Instagram, TikTok, X, Vimeo and more).";
+  }
+  playlistVideoButton.classList.toggle("on", playlistMode === "video");
+  playlistAllButton.classList.toggle("on", playlistMode === "playlist");
+  updateSendButton();
 }
 
 async function init() {
@@ -230,6 +259,8 @@ async function init() {
 
   formatButtons.video.onclick = () => setFormat("video");
   formatButtons.audio.onclick = () => setFormat("audio");
+  playlistVideoButton.onclick = () => setPlaylistMode("video");
+  playlistAllButton.onclick = () => setPlaylistMode("playlist");
   browseButton.onclick = browse;
   resetButton.onclick = useDefaultFolder;
   recentSelect.onchange = () => {
@@ -249,7 +280,8 @@ async function init() {
 
     sendButton.disabled = true;
     try {
-      await sendToApp(link, options);
+      const downloadUrl = prepareYouTubeDownloadUrl(link, playlistMode);
+      await sendToApp(downloadUrl, options);
       // Remember folders that are not already one of the standard choices.
       const standard = [defaultPath("video"), defaultPath("audio")];
       if (folder && !standard.some((p) => samePath(p, folder))) await rememberFolder(folder);
@@ -269,6 +301,7 @@ if (chrome.tabs && chrome.tabs.onUpdated) {
     if (!changeInfo.url || !updatedTab.active) return;
     if (videoKey(changeInfo.url) === videoKey(link)) return;
     link = changeInfo.url;
+    setPlaylistMode("video");
     useDefaultFolder();
     refreshPage(updatedTab.title);
     say("");
