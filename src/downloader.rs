@@ -5,8 +5,10 @@ use eframe::egui;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DownloadFormat {
@@ -169,18 +171,44 @@ pub enum Message {
 /// Starts the download on a background thread. Results arrive through `sender`.
 pub fn spawn(request: Request, sender: Sender<Message>, ctx: egui::Context) {
     thread::spawn(move || {
-        let args = build_args(&request);
         let output_folder = request.output_folder.clone();
+        let temp_dir = match create_download_temp_dir(&output_folder) {
+            Ok(path) => path,
+            Err(error) => {
+                let message = fail(format!(
+                    "Could not create the temporary download folder: {error}"
+                ));
+                let _ = sender.send(message);
+                ctx.request_repaint();
+                return;
+            }
+        };
+        let args = build_args(&request, &temp_dir);
         let report = |message: Message| {
             let _ = sender.send(message);
             ctx.request_repaint(); // wake the UI so it picks the message up
         };
         let outcome = run(&args, &report);
         let outcome = match outcome {
-            Message::Done { ok, text, .. } => Message::Done {
-                ok,
-                text,
-                output_folder: ok.then_some(output_folder),
+            Message::Done { ok, text, .. } => {
+                let temp_note = if ok {
+                    // yt-dlp has finished and moved the final file(s) to the output folder.
+                    // Only now is it safe to remove this run's isolated temporary workspace.
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    remove_empty_temp_parent(&temp_dir);
+                    None
+                } else if cleanup_if_empty(&temp_dir) {
+                    // Don't leave empty run folders behind after an early failure.
+                    None
+                } else {
+                    // Preserve partial fragments after a failed download for diagnosis.
+                    Some(format!("Temporary files were kept in {}", temp_dir.display()))
+                };
+                Message::Done {
+                    ok,
+                    text: temp_note.map_or(text.clone(), |note| format!("{text} | {note}")),
+                    output_folder: ok.then_some(output_folder),
+                }
             },
             progress => progress,
         };
@@ -188,7 +216,7 @@ pub fn spawn(request: Request, sender: Sender<Message>, ctx: egui::Context) {
     });
 }
 
-fn build_args(request: &Request) -> Vec<String> {
+fn build_args(request: &Request, temp_dir: &Path) -> Vec<String> {
     let mut args = vec![request.url.clone()];
     // Be explicit: yt-dlp otherwise infers playlist behavior from the URL. This keeps
     // single-video downloads stable and makes the user's playlist choice deterministic.
@@ -210,6 +238,11 @@ fn build_args(request: &Request) -> Vec<String> {
                 // expose MPEG-TS; yt-dlp/FFmpeg should preserve the source container.
                 // --hls-use-mpegts also keeps HLS output in a transport-stream container.
                 args.push("--hls-use-mpegts".to_owned());
+                // yt-dlp defaults to one HLS/DASH fragment at a time. Four concurrent
+                // fragment requests improve throughput without being overly aggressive
+                // toward smaller CDN servers. This is limited to extension-supplied
+                // external media URLs; normal YouTube selection/behavior is unchanged.
+                args.extend(["--concurrent-fragments".to_owned(), "4".to_owned()]);
             } else {
                 args.extend(["--merge-output-format".to_owned(), "mp4".to_owned()]);
             }
@@ -236,19 +269,65 @@ fn build_args(request: &Request) -> Vec<String> {
     }
     let output_root = request
         .output_folder
-        .trim_end_matches(['\\', '/'])
-        .replace('%', "%%");
+        .trim_end_matches(['\\', '/']);
+    // Keep the output template relative. yt-dlp ignores --paths when -o is an
+    // absolute path, so home: and temp: must be configured explicitly below.
     let output_template = if request.playlist {
-        format!("{output_root}/%(playlist_title)s/%(playlist_index)03d - %(title)s.%(ext)s")
+        "%(playlist_title)s/%(playlist_index)03d - %(title)s.%(ext)s".to_owned()
     } else {
-        format!("{output_root}/%(title)s.%(ext)s")
+        "%(title)s.%(ext)s".to_owned()
     };
     args.extend(["-o".to_owned(), output_template]);
+    // Final files go to the selected folder; all intermediate files go to this
+    // download's isolated .temp child directory. yt-dlp moves completed files home.
+    args.extend(["--paths".to_owned(), format!("home:{output_root}")]);
+    args.extend(["--paths".to_owned(), format!("temp:{}", temp_dir.display())]);
     if request.playlist {
         // Keep filenames safe on Windows and consistently identify playlist items.
         args.push("--windows-filenames".to_owned());
     }
     args
+}
+
+static TEMP_RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Creates a private per-download workspace under `<output>/.temp/`.
+/// A unique child folder prevents concurrent downloads from sharing partial files.
+fn create_download_temp_dir(output_folder: &str) -> std::io::Result<PathBuf> {
+    let root = PathBuf::from(output_folder).join(".temp");
+    std::fs::create_dir_all(&root)?;
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let counter = TEMP_RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let run_dir = root.join(format!("{}-{timestamp:x}-{counter:x}", std::process::id()));
+    std::fs::create_dir(&run_dir)?;
+    Ok(run_dir)
+}
+
+/// Remove this run's directory only when it is empty, then remove an empty `.temp` parent.
+fn cleanup_if_empty(run_dir: &Path) -> bool {
+    let is_empty = std::fs::read_dir(run_dir)
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(false);
+    if !is_empty || std::fs::remove_dir(run_dir).is_err() {
+        return false;
+    }
+    remove_empty_temp_parent(run_dir);
+    true
+}
+
+/// Remove the shared `.temp` parent only when no other download is using it.
+fn remove_empty_temp_parent(run_dir: &Path) {
+    if let Some(parent) = run_dir.parent() {
+        let is_empty = std::fs::read_dir(parent)
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(false);
+        if is_empty {
+            let _ = std::fs::remove_dir(parent);
+        }
+    }
 }
 
 fn fail(text: impl Into<String>) -> Message {
@@ -504,21 +583,39 @@ mod tests {
 
     #[test]
     fn single_video_keeps_no_playlist_and_original_output_layout() {
-        let args = build_args(&request(false, DownloadFormat::Video));
+        let args = build_args(
+            &request(false, DownloadFormat::Video),
+            Path::new(r"C:\Downloads\Video\.temp\test"),
+        );
         assert!(args.iter().any(|arg| arg == "--no-playlist"));
         assert!(!args.iter().any(|arg| arg == "--yes-playlist"));
-        assert!(args.iter().any(|arg| arg == r"C:\Downloads\Video/%(title)s.%(ext)s"));
+        assert!(args.iter().any(|arg| arg == "%(title)s.%(ext)s"));
+        assert!(args.windows(2).any(|pair| {
+            pair[0] == "--paths" && pair[1] == r"home:C:\Downloads\Video"
+        }));
+        assert!(args.windows(2).any(|pair| {
+            pair[0] == "--paths" && pair[1] == r"temp:C:\Downloads\Video\.temp\test"
+        }));
     }
 
     #[test]
     fn playlist_uses_explicit_mode_and_playlist_subfolder() {
-        let args = build_args(&request(true, DownloadFormat::Video));
+        let args = build_args(
+            &request(true, DownloadFormat::Video),
+            Path::new(r"C:\Downloads\Video\.temp\test"),
+        );
         assert!(args.iter().any(|arg| arg == "--yes-playlist"));
         assert!(!args.iter().any(|arg| arg == "--no-playlist"));
         assert!(args.iter().any(|arg| {
-            arg == r"C:\Downloads\Video/%(playlist_title)s/%(playlist_index)03d - %(title)s.%(ext)s"
+            arg == "%(playlist_title)s/%(playlist_index)03d - %(title)s.%(ext)s"
         }));
         assert!(args.iter().any(|arg| arg == "--windows-filenames"));
+        assert!(args.windows(2).any(|pair| {
+            pair[0] == "--paths" && pair[1] == r"home:C:\Downloads\Video"
+        }));
+        assert!(args.windows(2).any(|pair| {
+            pair[0] == "--paths" && pair[1] == r"temp:C:\Downloads\Video\.temp\test"
+        }));
     }
 
     #[test]
@@ -526,18 +623,35 @@ mod tests {
         let mut request = request(false, DownloadFormat::Video);
         request.url = "https://cdn.example.org/proxy/m3u8?d=redacted".to_owned();
         request.media_url = true;
-        let args = build_args(&request);
-        assert!(args.windows(2).any(|pair| pair[0] == "-f" && pair[1] == "bv*+ba/b"));
+        let args = build_args(
+            &request,
+            Path::new(r"C:\Downloads\Video\.temp\test"),
+        );
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "-f" && pair[1] == "bv*+ba/b"));
         assert!(args.iter().any(|arg| arg == "--hls-use-mpegts"));
+        assert!(args.windows(2).any(|pair| {
+            pair[0] == "--concurrent-fragments" && pair[1] == "4"
+        }));
         assert!(!args.iter().any(|arg| arg == "--merge-output-format"));
+        assert!(args.iter().any(|arg| arg == "%(title)s.%(ext)s"));
     }
 
     #[test]
     fn normal_video_keeps_existing_mp4_format_selection() {
-        let args = build_args(&request(false, DownloadFormat::Video));
-        assert!(args.windows(2).any(|pair| pair[0] == "-f" && pair[1].contains("[ext=mp4]")));
-        assert!(args.windows(2).any(|pair| pair[0] == "--merge-output-format" && pair[1] == "mp4"));
+        let args = build_args(
+            &request(false, DownloadFormat::Video),
+            Path::new(r"C:\Downloads\Video\.temp\test"),
+        );
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "-f" && pair[1].contains("[ext=mp4]")));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--merge-output-format" && pair[1] == "mp4"));
         assert!(!args.iter().any(|arg| arg == "--hls-use-mpegts"));
+        assert!(!args.iter().any(|arg| arg == "--concurrent-fragments"));
     }
 
     #[test]
@@ -545,13 +659,21 @@ mod tests {
         let mut request = request(false, DownloadFormat::Video);
         request.media_url = true;
         request.quality = Quality::Up720;
-        let args = build_args(&request);
-        assert!(args.windows(2).any(|pair| pair[0] == "-f" && pair[1] == "bv*[height<=720]+ba/b[height<=720]"));
+        let args = build_args(
+            &request,
+            Path::new(r"C:\Downloads\Video\.temp\test"),
+        );
+        assert!(args.windows(2).any(|pair| {
+            pair[0] == "-f" && pair[1] == "bv*[height<=720]+ba/b[height<=720]"
+        }));
     }
 
     #[test]
     fn audio_playlist_keeps_mp3_conversion_options() {
-        let args = build_args(&request(true, DownloadFormat::Audio));
+        let args = build_args(
+            &request(true, DownloadFormat::Audio),
+            Path::new(r"C:\Downloads\Video\.temp\test"),
+        );
         for expected in ["-x", "--audio-format", "mp3", "--no-keep-video", "--yes-playlist"] {
             assert!(args.iter().any(|arg| arg == expected));
         }
@@ -559,14 +681,42 @@ mod tests {
 
     #[test]
     fn forwards_referer_and_origin_headers_when_supplied() {
-        let args = build_args(&request(false, DownloadFormat::Video));
-        assert!(args.windows(2).any(|pair| pair[0] == "--referer" && pair[1].starts_with("https://anisrc.com/")));
-        assert!(args.windows(2).any(|pair| pair[0] == "--add-headers" && pair[1] == "Origin: https://anisrc.com"));
+        let args = build_args(
+            &request(false, DownloadFormat::Video),
+            Path::new(r"C:\Downloads\Video\.temp\test"),
+        );
+        assert!(args.windows(2).any(|pair| {
+            pair[0] == "--referer" && pair[1].starts_with("https://anisrc.com/")
+        }));
+        assert!(args.windows(2).any(|pair| {
+            pair[0] == "--add-headers" && pair[1] == "Origin: https://anisrc.com"
+        }));
+    }
+
+    #[test]
+    fn temporary_workspace_is_created_under_dot_temp_with_unique_run_folder() {
+        let base = std::env::temp_dir().join(format!("ytdl-temp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let first = create_download_temp_dir(base.to_str().unwrap()).unwrap();
+        let second = create_download_temp_dir(base.to_str().unwrap()).unwrap();
+        assert_eq!(
+            first.parent().unwrap().to_path_buf(),
+            base.join(".temp")
+        );
+        assert_ne!(first, second);
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
     fn parses_playlist_item_progress() {
-        assert_eq!(parse_playlist_item("[download] Downloading item 2 of 12"), Some((2, 12)));
-        assert_eq!(parse_playlist_item("[download] Downloading item 0 of 12"), None);
+        assert_eq!(
+            parse_playlist_item("[download] Downloading item 2 of 12"),
+            Some((2, 12))
+        );
+        assert_eq!(
+            parse_playlist_item("[download] Downloading item 0 of 12"),
+            None
+        );
     }
 }

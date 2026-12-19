@@ -45,3 +45,12 @@ change. The desktop app already accepts the `media_url`, `referer`, and `origin`
 ## External media and HLS support (extension v1.8.0)
 
 Browser-extension media URLs are handled separately from ordinary website URLs. For these direct media/manifest downloads, yt-dlp is allowed to select the available container and codecs (`bv*+ba/b`) instead of being restricted to MP4/M4A. HLS downloads use MPEG-TS segment handling and are not forcibly remuxed to MP4, so MPEG-TS sources can remain in their native container. Ordinary website downloads retain the existing MP4-focused quality selectors.
+
+## v1.9.0 — HLS fragment performance and temporary files
+
+- Extension-supplied external video/manifest URLs use four concurrent HLS/DASH fragments (`--concurrent-fragments 4`) to improve throughput on supported native fragment downloaders.
+- Normal YouTube format selection is unchanged.
+- yt-dlp intermediate files are directed to a per-download workspace under `<selected video folder>/.temp/`.
+- Completed output files are moved to the selected output folder and the successful run's temporary workspace is removed.
+- If a download fails, non-empty temporary data is retained inside `.temp` to aid troubleshooting; empty run folders are removed.
+- Each active download gets a unique workspace so simultaneous downloads do not share partial files.
