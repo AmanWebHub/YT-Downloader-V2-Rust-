@@ -1,6 +1,6 @@
 # Rust build output
 /target/
-
+repomix-output.xml 
 
 # Rust backup / temporary files
 **/*.rs.bk
@@ -34,3 +34,4 @@ Desktop.ini
 /screenshots/
 *.rar
 *.zip
+*.xml

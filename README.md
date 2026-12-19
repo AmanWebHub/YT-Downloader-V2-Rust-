@@ -54,3 +54,13 @@ Browser-extension media URLs are handled separately from ordinary website URLs. 
 - Completed output files are moved to the selected output folder and the successful run's temporary workspace is removed.
 - If a download fails, non-empty temporary data is retained inside `.temp` to aid troubleshooting; empty run folders are removed.
 - Each active download gets a unique workspace so simultaneous downloads do not share partial files.
+
+## v2.0.0 — Floating player button and MKV discovery
+
+- Adds an in-player Download button for visible HTML5 video elements, including dynamically added players and embedded frames.
+- Discovers direct MKV, MP4, WebM, MOV, AVI and other exposed video URLs, with a network-request fallback for cross-origin media.
+- Uses the selected player's direct source when available; blob-based HLS/DASH players continue to use discovered manifests.
+- Preserves the existing desktop bridge API (v6), playlist workflow, Referer/Origin handling, HLS/DASH support and `.temp` workspace behavior.
+- No output-container conversion option was added: direct MKV sources are passed to yt-dlp as supplied.
+
+See [FLOATING_DOWNLOAD_MKV_TESTING.md](FLOATING_DOWNLOAD_MKV_TESTING.md) for installation and testing steps.

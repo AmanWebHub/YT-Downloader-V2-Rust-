@@ -1,11 +1,13 @@
 importScripts("app.js");
 
-// Capture playlist request URLs as the page/player requests them. Resource Timing can omit
-// cross-origin entries, especially inside embedded player frames; webRequest sees the request
-// before that page-level visibility restriction applies. Only manifest-looking URLs are kept.
+// Capture playlist and direct media request URLs as the page/player requests them. Resource
+// Timing can omit cross-origin entries, especially inside embedded player frames; webRequest
+// sees the request before that page-level visibility restriction applies.
 const recentPlaylistsByTab = new Map();
+const recentMediaByTab = new Map();
 const PLAYLIST_TTL_MS = 10 * 60 * 1000;
 const MAX_PLAYLISTS_PER_TAB = 30;
+const MEDIA_TTL_MS = 3 * 60 * 1000;
 
 // Subtitle playlists are valid HLS manifests too, but they are not downloadable video.
 // Keep them out of both network capture and page-level Resource Timing discovery.
@@ -46,35 +48,60 @@ function isPlaylistRequestUrl(value) {
   return getPlaylistPriority(value) > 0;
 }
 
+function isDirectVideoUrl(value) {
+  if (typeof value !== "string" || !/^https?:\/\//i.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return /\.(?:mkv|mp4|m4v|webm|mov|ogv|avi)(?:$|[?#])/i.test(url.href) &&
+      !isSubtitlePlaylistUrl(value);
+  } catch { return false; }
+}
+
 if (chrome.webRequest && chrome.webRequest.onBeforeRequest) {
   chrome.webRequest.onBeforeRequest.addListener((details) => {
-    if (!Number.isInteger(details.tabId) || details.tabId < 0 || !isPlaylistRequestUrl(details.url)) return;
+    if (!Number.isInteger(details.tabId) || details.tabId < 0) return;
     const now = Date.now();
-    const previous = (recentPlaylistsByTab.get(details.tabId) || [])
-      .filter((item) => now - item.seenAt < PLAYLIST_TTL_MS);
     const referer = details.documentUrl || details.initiator || "";
-    // Refresh duplicate requests rather than accumulating repeated entries.
-    const next = previous.filter((item) => item.url !== details.url);
-    next.unshift({
-      url: details.url,
-      referer: /^https:\/\//i.test(referer) ? referer : "",
-      frameId: details.frameId,
-      priority: getPlaylistPriority(details.url),
-      seenAt: now,
-    });
-    const bounded = next.slice(0, MAX_PLAYLISTS_PER_TAB);
-    recentPlaylistsByTab.set(details.tabId, bounded);
-    // session storage survives service-worker suspension but is cleared when the browser session ends.
-    if (chrome.storage && chrome.storage.session) {
-      chrome.storage.session.set({ [`playlist_tab_${details.tabId}`]: bounded }).catch(() => {});
+
+    if (isPlaylistRequestUrl(details.url)) {
+      const previous = (recentPlaylistsByTab.get(details.tabId) || [])
+        .filter((item) => now - item.seenAt < PLAYLIST_TTL_MS);
+      const next = previous.filter((item) => item.url !== details.url);
+      next.unshift({
+        url: details.url,
+        referer: /^https:\/\//i.test(referer) ? referer : "",
+        frameId: details.frameId,
+        priority: getPlaylistPriority(details.url),
+        seenAt: now,
+      });
+      const bounded = next.slice(0, MAX_PLAYLISTS_PER_TAB);
+      recentPlaylistsByTab.set(details.tabId, bounded);
+      if (chrome.storage && chrome.storage.session) {
+        chrome.storage.session.set({ [`playlist_tab_${details.tabId}`]: bounded }).catch(() => {});
+      }
+    }
+
+    // Capture direct file requests too, especially MKV URLs that may not appear in
+    // the page's Resource Timing buffer because of cross-origin timing restrictions.
+    if (isDirectVideoUrl(details.url) || (details.type === "media" && isHttpUrl(details.url))) {
+      const previous = (recentMediaByTab.get(details.tabId) || [])
+        .filter((item) => now - item.seenAt < MEDIA_TTL_MS);
+      const next = previous.filter((item) => item.url !== details.url);
+      next.unshift({ url: details.url, referer: /^https:\/\//i.test(referer) ? referer : "", frameId: details.frameId, seenAt: now });
+      const bounded = next.slice(0, MAX_PLAYLISTS_PER_TAB);
+      recentMediaByTab.set(details.tabId, bounded);
+      if (chrome.storage && chrome.storage.session) {
+        chrome.storage.session.set({ [`media_tab_${details.tabId}`]: bounded }).catch(() => {});
+      }
     }
   }, { urls: ["<all_urls>"] });
 }
 
 chrome.tabs && chrome.tabs.onRemoved && chrome.tabs.onRemoved.addListener((tabId) => {
   recentPlaylistsByTab.delete(tabId);
+  recentMediaByTab.delete(tabId);
   if (chrome.storage && chrome.storage.session) {
-    chrome.storage.session.remove(`playlist_tab_${tabId}`).catch(() => {});
+    chrome.storage.session.remove([`playlist_tab_${tabId}`, `media_tab_${tabId}`]).catch(() => {});
   }
 });
 
@@ -186,7 +213,7 @@ function discoverPageMedia() {
     } else if (/\/proxy\/segment\//i.test(lower) || /\.(?:ts|m4s|cmfv|cmfa)(?:$|[?#])/i.test(lower)) {
       score = 15;
       kind = "segment";
-    } else if (/\.(?:mp4|m4v|webm|mov|mp3|m4a|aac|ogg|ogv)(?:$|[?#])/i.test(lower)) {
+    } else if (/\.(?:mkv|mp4|m4v|webm|mov|avi|mp3|m4a|aac|ogg|ogv)(?:$|[?#])/i.test(lower)) {
       score = 70;
       kind = "media";
     } else if (mime === "video" || mime === "audio") {
@@ -223,19 +250,16 @@ function chooseMediaCandidate(discovery, contextSource) {
     !isSubtitlePlaylistUrl(item.url);
   const isSegment = (value) => /\/proxy\/segment\//i.test(value || "") || /\.(?:ts|m4s|cmfv|cmfa)(?:$|[?#])/i.test(value || "");
 
-  // A player may expose the currently buffered TS segment as context-menu srcUrl.
-  // Prefer the playlist discovered in Resource Timing so yt-dlp can assemble the full title.
+  // If the selected player exposes a direct file (including MKV), use that exact source
+  // rather than an unrelated manifest belonging to another player on the same page.
+  if (isHttpUrl(contextSource) && !isSegment(contextSource)) {
+    const exact = candidates.find((item) => item.url === contextSource);
+    return exact || { url: contextSource, kind: "media", source: "selected-video", score: 180 };
+  }
+
+  // Blob-based HLS/DASH players need their manifest, not an individual TS/fMP4 segment.
   const manifest = candidates.find(isManifest);
   if (manifest) return manifest;
-
-  if (isHttpUrl(contextSource)) {
-    const exact = candidates.find((item) => item.url === contextSource);
-    if (exact && !isSegment(exact.url)) return exact;
-    // Do not send a single disguised TS segment when no manifest was discovered.
-    if (!isSegment(contextSource)) {
-      return { url: contextSource, kind: "media", source: "context-menu", score: 130 };
-    }
-  }
   return candidates.find((item) => !isSegment(item.url)) || candidates[0] || null;
 }
 
@@ -262,6 +286,65 @@ async function getRecentPlaylist(tabId, frameId) {
   pool.sort((a, b) => b.priority - a.priority || b.seenAt - a.seenAt);
   return pool[0] || null;
 }
+
+async function getRecentDirectMedia(tabId, frameId) {
+  const now = Date.now();
+  let items = recentMediaByTab.get(tabId) || [];
+  if (!items.length && chrome.storage && chrome.storage.session) {
+    try {
+      const stored = await chrome.storage.session.get(`media_tab_${tabId}`);
+      items = stored[`media_tab_${tabId}`] || [];
+    } catch {}
+  }
+  items = items.filter((item) => item && isHttpUrl(item.url) && now - item.seenAt < MEDIA_TTL_MS);
+  recentMediaByTab.set(tabId, items);
+  const frameItems = items.filter((item) => item.frameId === frameId);
+  const pool = frameItems.length ? frameItems : items;
+  return pool[0] || null;
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (!message || message.type !== "YTDL_DOWNLOAD_VIDEO") return false;
+  (async () => {
+    try {
+      const tabId = sender && sender.tab && sender.tab.id;
+      const frameId = Number.isInteger(sender && sender.frameId) ? sender.frameId : 0;
+      if (!Number.isInteger(tabId)) throw new Error("Could not identify the browser tab.");
+      const discovery = await discoverMediaInFrame(tabId, frameId);
+      const observedPlaylist = await getRecentPlaylist(tabId, frameId);
+      const observedMedia = await getRecentDirectMedia(tabId, frameId);
+      const sources = [message.currentSrc, ...(Array.isArray(message.sources) ? message.sources : [])]
+        .filter((value) => isHttpUrl(value));
+      let candidate = null;
+      for (const source of sources) {
+        candidate = chooseMediaCandidate(discovery, source);
+        if (candidate) break;
+      }
+      // For players hiding their source, prefer a recent direct media request in the same
+      // frame (including MKV), then fall back to the observed HLS/DASH manifest.
+      if ((!candidate || !isHttpUrl(candidate.url)) && observedMedia) {
+        candidate = { url: observedMedia.url, kind: "media", source: "webRequest" };
+      }
+      if ((!candidate || !isHttpUrl(candidate.url)) && observedPlaylist) {
+        candidate = { url: observedPlaylist.url, kind: "manifest", source: "webRequest" };
+      }
+      if (!candidate && discovery) candidate = chooseMediaCandidate(discovery, "");
+      const targetUrl = candidate && candidate.url;
+      if (!isHttpUrl(targetUrl)) throw new Error("No supported video source was found. Try starting playback first.");
+      const pageUrl = (discovery && discovery.pageUrl) || message.pageUrl || sender.url || "";
+      let origin = "";
+      let referer = "";
+      try { const page = new URL(pageUrl); if (page.protocol === "https:") { origin = page.origin; referer = page.href; } } catch {}
+      await sendToApp(targetUrl, { format: "video", media_url: true, referer, origin });
+      await flashBadge("OK", "#1e8e3e");
+      sendResponse({ ok: true });
+    } catch (error) {
+      await flashBadge("!", "#d93025");
+      sendResponse({ ok: false, error: error && error.message ? error.message : "Download request failed." });
+    }
+  })();
+  return true;
+});
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   try {
