@@ -9,7 +9,11 @@ use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+// Give the extension a short moment to finish resolving a player source. If several
+// link events arrive together, the newest one wins instead of starting the first one.
+const EXTENSION_AUTO_START_DELAY: Duration = Duration::from_millis(850);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
@@ -52,6 +56,7 @@ pub struct DownloadApp {
     pending_extension_referer: Option<String>,
     pending_extension_origin: Option<String>,
     pending_extension_media_url: Option<String>,
+    pending_extension_auto_start: Option<Instant>,
     pub auto_start_from_browser: bool,
     pub keep_in_tray: bool,
     pub extension_listening: bool,
@@ -134,6 +139,7 @@ impl DownloadApp {
             pending_extension_referer: None,
             pending_extension_origin: None,
             pending_extension_media_url: None,
+            pending_extension_auto_start: None,
             auto_start_from_browser: true,
             keep_in_tray: true,
             extension_listening,
@@ -231,6 +237,8 @@ impl DownloadApp {
     }
 
     pub fn start_download(&mut self, ctx: &egui::Context) {
+        // A manual Download click takes precedence over a waiting browser auto-start.
+        self.pending_extension_auto_start = None;
         let url = self.url.trim().to_owned();
         if self.playlist && is_video_with_playlist(&url) {
             self.playlist_prompt = Some(url);
@@ -416,19 +424,32 @@ impl DownloadApp {
                 self.folder_format = self.format;
             }
             if self.auto_start_from_browser && !self.downloading {
-                if folder_chosen {
+                if folder_chosen && self.pending_extension_folder_restore.is_none() {
                     self.pending_extension_folder_restore = Some(previous_folder);
                 }
-                self.start_download(ctx);
-                self.restore_extension_folder_if_started();
+                // Do not launch immediately. A short debounce lets the extension finish
+                // resolving the current player's URL and coalesces rapid link messages.
+                self.pending_extension_auto_start =
+                    Some(Instant::now() + EXTENSION_AUTO_START_DELAY);
+                self.set_status(Tone::Info, "Checking the latest browser link…");
             } else if self.downloading {
+                self.pending_extension_auto_start = None;
                 self.set_status(
                     Tone::Info,
                     "Link received from the browser. Press Download when the current one finishes.",
                 );
             } else {
+                self.pending_extension_auto_start = None;
                 self.set_status(Tone::Info, "Link received from the browser. Press Download to start.");
             }
+        }
+
+        if !self.downloading
+            && self.pending_extension_auto_start.is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.pending_extension_auto_start = None;
+            self.start_download(ctx);
+            self.restore_extension_folder_if_started();
         }
     }
 }
@@ -461,6 +482,8 @@ impl eframe::App for DownloadApp {
         self.poll_messages(ctx);
 
         if self.downloading {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if self.pending_extension_auto_start.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
         if let Some(screenshot) = self.screenshot.as_mut() {

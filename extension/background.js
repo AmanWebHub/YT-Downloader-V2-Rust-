@@ -5,9 +5,9 @@ importScripts("app.js");
 // sees the request before that page-level visibility restriction applies.
 const recentPlaylistsByTab = new Map();
 const recentMediaByTab = new Map();
-const PLAYLIST_TTL_MS = 10 * 60 * 1000;
+const PLAYLIST_TTL_MS = 2 * 60 * 1000;
 const MAX_PLAYLISTS_PER_TAB = 30;
-const MEDIA_TTL_MS = 3 * 60 * 1000;
+const MEDIA_TTL_MS = 2 * 60 * 1000;
 
 // Subtitle playlists are valid HLS manifests too, but they are not downloadable video.
 // Keep them out of both network capture and page-level Resource Timing discovery.
@@ -62,6 +62,20 @@ if (chrome.webRequest && chrome.webRequest.onBeforeRequest) {
     if (!Number.isInteger(details.tabId) || details.tabId < 0) return;
     const now = Date.now();
     const referer = details.documentUrl || details.initiator || "";
+
+    // A full page navigation starts a new media context. Discard sources from the
+    // previous page so a fast click on the extension cannot select its old stream.
+    if (details.type === "main_frame") {
+      recentPlaylistsByTab.delete(details.tabId);
+      recentMediaByTab.delete(details.tabId);
+      if (chrome.storage && chrome.storage.session) {
+        chrome.storage.session.remove([
+          `playlist_tab_${details.tabId}`,
+          `media_tab_${details.tabId}`,
+        ]).catch(() => {});
+      }
+      return;
+    }
 
     if (isPlaylistRequestUrl(details.url)) {
       const previous = (recentPlaylistsByTab.get(details.tabId) || [])
@@ -279,11 +293,11 @@ async function getRecentPlaylist(tabId, frameId) {
     .filter((item) => item.priority > 0);
   recentPlaylistsByTab.set(tabId, items);
 
-  // Prefer a valid playlist from the clicked frame. Within that frame, rank the likely
-  // master/video manifest above subtitle-like or generic playlist requests, then use recency.
+  // Prefer the newest valid playlist from the clicked frame. Priority is only a tie-breaker:
+  // a fresh stream for the current video must beat a higher-ranked stale stream.
   const frameItems = items.filter((item) => item.frameId === frameId);
   const pool = frameItems.length ? frameItems : items;
-  pool.sort((a, b) => b.priority - a.priority || b.seenAt - a.seenAt);
+  pool.sort((a, b) => b.seenAt - a.seenAt || b.priority - a.priority);
   return pool[0] || null;
 }
 
