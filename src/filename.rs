@@ -5,8 +5,10 @@
 //! "master" / "index". This module picks a better name and makes it safe for Windows.
 //!
 //! Priority (first usable one wins):
-//! 1. the title yt-dlp extracted, unless it is just a generic manifest/ID-like name
-//! 2. the title supplied by the browser extension (og:title, page title, player title)
+//! 1. the title supplied by the browser extension (og:title, page title, player title). The page
+//!    knows the real video name; for a bare media URL yt-dlp only knows the URL's file name
+//!    (`pieces.m3u8` -> "pieces", `m.m3u8` -> "m"), which is never better.
+//! 2. the title yt-dlp extracted, unless it is just a generic manifest/ID-like name
 //! 3. a descriptive file name found in the media URL itself
 //! 4. a generic-but-nonempty browser title
 //! 5. `video_<unix time>`
@@ -137,6 +139,13 @@ fn is_noise_token(token: &str) -> bool {
         && token[letters_len..].chars().all(|c| c.is_ascii_digit())
 }
 
+/// True when a browser-supplied title is good enough to name the file, so asking yt-dlp for a
+/// title is unnecessary.
+pub fn is_usable_title(title: &str) -> bool {
+    let clean = sanitize_filename(title);
+    !clean.is_empty() && !is_generic_title(&clean)
+}
+
 /// The last path segment of `url` without its extension, percent-decoded. None when the URL
 /// has no usable segment.
 pub fn url_basename_stem(url: &str) -> Option<String> {
@@ -184,10 +193,10 @@ pub fn choose_output_stem(
         let clean = sanitize_filename(candidate?);
         (!clean.is_empty() && !is_generic_title(&clean)).then_some(clean)
     };
-    if let Some(name) = usable(ytdlp_title) {
+    if let Some(name) = usable(browser_title) {
         return name;
     }
-    if let Some(name) = usable(browser_title) {
+    if let Some(name) = usable(ytdlp_title) {
         return name;
     }
     if let Some(name) = usable(url_basename_stem(media_url).as_deref()) {
@@ -203,7 +212,9 @@ pub fn choose_output_stem(
     format!("video_{unix_seconds}")
 }
 
-/// True when `folder` already holds `stem` or `stem.<anything>`.
+/// True when `folder` already holds `stem` or `stem.<anything>`. Any extension counts, on purpose:
+/// with `-x --no-keep-video` yt-dlp would otherwise reuse (and then delete) an existing video that
+/// has the same stem when extracting audio.
 fn stem_in_use(folder: &Path, stem: &str) -> bool {
     let wanted = stem.to_lowercase();
     let wanted_dot = format!("{wanted}.");
@@ -381,14 +392,34 @@ mod tests {
     }
 
     #[test]
-    fn ytdlp_title_wins_when_it_is_real() {
-        let stem = choose_output_stem(
-            Some("Actual Video Title"),
-            Some("Some Page Title"),
-            "https://cdn.example.org/master.m3u8",
-            1,
-        );
+    fn page_title_beats_names_yt_dlp_derives_from_the_media_url() {
+        // yt-dlp names a bare media URL after its file name: pieces.m3u8 -> "pieces", m.m3u8 -> "m".
+        let page = "BLEACH: Thousand-Year Blood War - The Calamity Episode 10";
+        let expected = "BLEACH - Thousand-Year Blood War - The Calamity Episode 10";
+        for (ytdlp, url) in [
+            ("pieces", "https://cdn.example.org/video/pieces.m3u8"),
+            ("m", "https://cdn.example.org/video/m.m3u8?token=abc"),
+            ("stream7x", "https://cdn.example.org/a/stream7x.mpd"),
+            ("Some Odd Word", "https://cdn.example.org/Some%20Odd%20Word.mp4"),
+        ] {
+            assert_eq!(choose_output_stem(Some(ytdlp), Some(page), url, 1), expected, "{url}");
+        }
+    }
+
+    #[test]
+    fn ytdlp_title_is_used_when_the_browser_sent_nothing_usable() {
+        let stem = choose_output_stem(Some("Actual Video Title"), None, "https://cdn.example.org/master.m3u8", 1);
         assert_eq!(stem, "Actual Video Title");
+        let stem = choose_output_stem(Some("Actual Video Title"), Some("Video"), "https://cdn.example.org/master.m3u8", 1);
+        assert_eq!(stem, "Actual Video Title");
+    }
+
+    #[test]
+    fn usable_title_check() {
+        assert!(is_usable_title("BLEACH: Thousand-Year Blood War - The Calamity Episode 10"));
+        assert!(!is_usable_title("Video"));
+        assert!(!is_usable_title("   "));
+        assert!(!is_usable_title("<>?*"));
     }
 
     #[test]
@@ -445,6 +476,15 @@ mod tests {
         std::fs::write(dir.join("MOVIE NIGHT (2).MKV"), b"x").unwrap();
         let (name, _hold) = reserve_unique_stem(&dir, "Movie Night");
         assert_eq!(name, "Movie Night (3)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_title_in_another_format_is_still_renamed_to_protect_existing_files() {
+        let dir = temp_folder("kinds");
+        std::fs::write(dir.join("Episode 10.mp4"), b"x").unwrap();
+        let (audio, _hold) = reserve_unique_stem(&dir, "Episode 10");
+        assert_eq!(audio, "Episode 10 (2)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -212,15 +212,22 @@ pub fn spawn(request: Request, sender: Sender<Message>, ctx: egui::Context) {
         // The reservation guard stays alive until this download ends, so two downloads with the
         // same title can never pick the same file name.
         let mut _name_reservation = None;
-        let output_name = if request.media_url
+        let output_name = if (request.media_url || request.title.is_some())
             && !request.playlist
             && !crate::local_server::is_known_site_url(&request.url)
         {
-            report(Message::Progress {
-                text: "Reading the video title…".to_owned(),
-                fraction: None,
-            });
-            let probed = probe_title(&request);
+            // The page's own title is the best name. Only when the browser sent nothing usable is
+            // yt-dlp asked, because for a bare media URL it can only offer the URL's file name.
+            let browser_title_usable = request.title.as_deref().is_some_and(filename::is_usable_title);
+            let probed = if browser_title_usable {
+                None
+            } else {
+                report(Message::Progress {
+                    text: "Reading the video title…".to_owned(),
+                    fraction: None,
+                });
+                probe_title(&request)
+            };
             let unix_seconds = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -341,13 +348,44 @@ fn build_args_named(request: &Request, temp_dir: &Path, output_name: Option<&str
         "%(title)s.%(ext)s".to_owned()
     };
     args.extend(["-o".to_owned(), output_template]);
+    // Titles often contain characters Windows does not allow in file names (: / \ | ? * < > ").
+    // Left alone, yt-dlp swaps them for odd full-width look-alikes (`：`, `？`, `＜`, `⧸`). Replace
+    // them with plain readable text first, so "Fate/Zero: Ep 1?" becomes "Fate-Zero - Ep 1".
+    args.extend(clean_title_args(request.playlist));
     // Final files go to the selected folder; all intermediate files go to this
     // download's isolated .temp child directory. yt-dlp moves completed files home.
     args.extend(["--paths".to_owned(), format!("home:{output_root}")]);
     args.extend(["--paths".to_owned(), format!("temp:{}", temp_dir.display())]);
-    if request.playlist {
-        // Keep filenames safe on Windows and consistently identify playlist items.
-        args.push("--windows-filenames".to_owned());
+    // Safety net for anything the replacements above did not cover (reserved names, etc.).
+    args.push("--windows-filenames".to_owned());
+    args
+}
+
+/// `--replace-in-metadata` rules applied (in order) to the title and playlist title before they are
+/// used in a file or folder name. Commas, apostrophes, parentheses, `&` and non-Latin letters are
+/// valid on Windows and are left untouched.
+fn clean_title_args(playlist: bool) -> Vec<String> {
+    // yt-dlp takes a comma-separated list of field names. Single downloads have no playlist title.
+    let fields = if playlist { "title,playlist_title" } else { "title" };
+    const RULES: [(&str, &str); 9] = [
+        (r"\s*:\s*", " - "),     // "Re:Zero: Ep 1"  -> "Re - Zero - Ep 1"
+        (r"[\\/|]", "-"),        // slash, backslash, pipe
+        ("\"", "'"),             // double quote -> single quote
+        (r"[<>?*]", ""),          // dropped
+        (r"[\x00-\x1f]", " "),   // control characters
+        (r"\s{2,}", " "),        // tidy repeated spaces
+        (r"^[\s.]+", ""),        // no leading dots/spaces
+        (r"[\s.]+$", ""),        // Windows drops trailing dots/spaces
+        (r"\s+-$", ""),          // a title that ended with ":" would end with " -"
+    ];
+    let mut args = Vec::with_capacity(RULES.len() * 4);
+    for (pattern, replacement) in RULES {
+        args.extend([
+            "--replace-in-metadata".to_owned(),
+            fields.to_owned(),
+            pattern.to_owned(),
+            replacement.to_owned(),
+        ]);
     }
     args
 }
@@ -973,12 +1011,32 @@ mod tests {
             let single = build_args(&request(false, format), Path::new(r"C:\Downloads\.temp\t"));
             assert!(single.iter().any(|arg| arg == "--no-playlist"));
             assert!(single.windows(2).any(|pair| pair[0] == "-o" && pair[1] == "%(title)s.%(ext)s"));
-            assert!(!single.iter().any(|arg| arg.contains("playlist_title")));
-            assert!(!single.iter().any(|arg| arg == "--windows-filenames"));
+            assert!(!single.iter().any(|arg| arg.contains("%(playlist_title)s")));
+            assert!(single.iter().any(|arg| arg == "--windows-filenames"));
+            assert!(single.iter().any(|arg| arg == "--replace-in-metadata"));
             let all = build_args(&request(true, format), Path::new(r"C:\Downloads\.temp\t"));
             assert!(all.iter().any(|arg| arg == "--yes-playlist"));
             assert!(all.iter().any(|arg| arg == "%(playlist_title)s/%(playlist_index)03d - %(title)s.%(ext)s"));
             assert!(all.iter().any(|arg| arg == "--windows-filenames"));
+        }
+    }
+
+    #[test]
+    fn title_cleaning_rules_are_sent_for_every_download_type() {
+        for (playlist, format) in [
+            (false, DownloadFormat::Video),
+            (false, DownloadFormat::Audio),
+            (true, DownloadFormat::Video),
+            (true, DownloadFormat::Audio),
+        ] {
+            let args = build_args(&request(playlist, format), Path::new(r"C:\Downloads\.temp\t"));
+            let rules = args.iter().filter(|arg| *arg == "--replace-in-metadata").count();
+            assert_eq!(rules, 9, "playlist={playlist}");
+            // Every rule targets the title and the playlist title, and runs before -o is used.
+            let fields = if playlist { "title,playlist_title" } else { "title" };
+            assert_eq!(args.iter().filter(|arg| *arg == fields).count(), 9);
+            let first_rule = args.iter().position(|arg| arg == "--replace-in-metadata").unwrap();
+            assert!(first_rule > 0);
         }
     }
 
