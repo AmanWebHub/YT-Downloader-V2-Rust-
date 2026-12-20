@@ -1,11 +1,13 @@
-# Floating button: choose MP4 or MP3
+# Floating button: one "Download ▾" button with an MP4 / MP3 dropdown
 
-The floating on-video button now shows two buttons, **MP4** and **MP3**, in the same top-right spot.
-Each click sends an explicit format, exactly like the right-click menu's two options, instead of using
-whatever format the Windows app last had selected.
+Clicking the floating on-video button opens a small menu with **MP4** and **MP3**, like the two options
+in the right-click menu. The chosen format is sent explicitly, so it no longer depends on the format last
+selected in the Windows app.
 
-- Works on YouTube (page link, same as before) and on other sites (media link and title, same as before).
+- Menu closes after choosing, on an outside click, on Escape, or when the button goes away.
+- While the menu is open the button stays visible (including on YouTube when its controls auto-hide).
+- Works on YouTube (page link) and on other sites (media link + page title).
 - Quality, folder and playlist choices stay in the toolbar popup; the right-click menu is unchanged.
 - An older content script that sends no format still downloads video.
 
-Files changed: `extension/content.js`, `extension/background.js`, `CHANGELOG_floating_button_formats.md` (new)
+Files changed: `extension/content.js`, `extension/background.js`, `extension/README.txt`

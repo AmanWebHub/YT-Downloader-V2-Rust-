@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "YTDownloader",
-  "version": "2.0.2",
+  "version": "2.0.3",
   "description": "Detect video sources on webpages and add an in-player Download button for YTDownloader.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsWu9GNgxDFgJcS2ozb2OwARSb5jBQCEdjUog2zhauCFxVbepemZLZS5pxUKZBOjZwkK1od+CKM+n7kYzbUWKJmbhAWKjd5R36own+YFmnkwVR50UNQL+G7DuYau33aZumHXTiFHerQ3t2PAccAMTPJ0ZMz7fV6EshqpJYskVaNndndjVt/LyidWmWWXUwDtVmQHAiY7tpPHy2ue7mfOmCtGFcvf92+RTAcORjpYvU9XIuzAv8oGw/6wM4XLAeGzZoljoDGkSCjRPCA3VT0NmOEQLKj0JLd+7nOxzy3UTdcyij4BBff7EZX6m6s6fnzlGNyKNhUVZt+0o7owNObZrfwIDAQAB",
   "permissions": [

@@ -369,16 +369,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // content script sends no format and gets video as before.
       const format = message.format === "audio" ? "audio" : "video";
 
-      const youtubePage = [message.pageUrl, sender && sender.url].find(isYouTubePageUrl);
-      if (youtubePage) {
-        if (!youtubePlaylistInfo(youtubePage).hasVideo) {
+      // Known yt-dlp-supported sites should use their page URL, not the universal player
+      // scanner. Their extractors understand the page/player and resolve the correct stream
+      // (including site-specific audio/video variants, titles and authentication).
+      // The universal media scanner is reserved for sites without a dedicated workflow.
+      const pageCandidates = [message.pageUrl, sender && sender.url, sender && sender.tab && sender.tab.url];
+      const supportedPage = pageCandidates.find(isSupportedUrl);
+      if (supportedPage) {
+        if (isYouTubePageUrl(supportedPage) && !youtubePlaylistInfo(supportedPage).hasVideo) {
           throw new Error("Open a YouTube video first, then try again.");
         }
-        await sendToApp(prepareYouTubeDownloadUrl(youtubePage, "video"), { format });
+        await sendToApp(prepareYouTubeDownloadUrl(supportedPage, "video"), { format });
         await flashBadge("OK", "#1e8e3e");
         sendResponse({ ok: true });
         return;
       }
+
 
       const discovery = await discoverMediaInFrame(tabId, frameId);
       const observedPlaylist = await getRecentPlaylist(tabId, frameId);
@@ -429,6 +435,20 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     if (info.menuItemId === "ytdownloader-video-mp4" || info.menuItemId === "ytdownloader-video-mp3") {
       const format = info.menuItemId === "ytdownloader-video-mp3" ? "audio" : "video";
       const frameId = Number.isInteger(info.frameId) ? info.frameId : 0;
+      const pageCandidates = [info.pageUrl, tab && tab.url, info.frameUrl];
+      const supportedPage = pageCandidates.find(isSupportedUrl);
+      // On supported services, let yt-dlp's site extractor resolve the page. Do not replace
+      // it with a raw media/manifest URL discovered by the generic scanner.
+      if (supportedPage) {
+        if (isYouTubePageUrl(supportedPage) && !youtubePlaylistInfo(supportedPage).hasVideo) {
+          await flashBadge("!", "#d93025");
+          return;
+        }
+        await sendToApp(prepareYouTubeDownloadUrl(supportedPage, "video"), { format });
+        await flashBadge("OK", "#1e8e3e");
+        return;
+      }
+
       const discovery = tab && Number.isInteger(tab.id)
         ? await discoverMediaInFrame(tab.id, frameId)
         : null;
