@@ -365,12 +365,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // YouTube players do not expose a downloadable media URL (the <video> uses a blob: URL), so
       // use the same page-URL workflow as the right-click menu: yt-dlp resolves the video itself,
       // names the file from its title and handles playlists exactly as before.
+      // The floating button offers MP4 and MP3 explicitly (like the right-click menu); an older
+      // content script sends no format and gets video as before.
+      const format = message.format === "audio" ? "audio" : "video";
+
       const youtubePage = [message.pageUrl, sender && sender.url].find(isYouTubePageUrl);
       if (youtubePage) {
         if (!youtubePlaylistInfo(youtubePage).hasVideo) {
           throw new Error("Open a YouTube video first, then try again.");
         }
-        await sendToApp(prepareYouTubeDownloadUrl(youtubePage, "video"));
+        await sendToApp(prepareYouTubeDownloadUrl(youtubePage, "video"), { format });
         await flashBadge("OK", "#1e8e3e");
         sendResponse({ ok: true });
         return;
@@ -409,7 +413,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       });
       // Sites with a dedicated yt-dlp extractor (YouTube, Vimeo, ...) already get correct names.
       const sendTitle = title && !isSupportedUrl(targetUrl);
-      await sendToApp(targetUrl, { format: "video", media_url: true, referer, origin, ...(sendTitle ? { title } : {}) });
+      await sendToApp(targetUrl, { format, media_url: true, referer, origin, ...(sendTitle ? { title } : {}) });
       await flashBadge("OK", "#1e8e3e");
       sendResponse({ ok: true });
     } catch (error) {

@@ -2,6 +2,11 @@
   "use strict";
   const HOST_ID = "__ytdownloader_overlay_host__";
   const BUTTON_LABEL = "Download with YTDownloader";
+  const MAIN_LABEL = "Download ▾";
+  const FORMAT_OPTIONS = [
+    ["video", "MP4", "Download video (MP4)"],
+    ["audio", "MP3", "Download audio only (MP3)"],
+  ];
   // youtube.com and its subdomains (www., m., music.) host the player themselves. youtu.be only
   // redirects, so it never shows a player.
   const IS_YOUTUBE_HOST = /(?:^|\.)youtube\.com$/i.test(location.hostname);
@@ -21,11 +26,20 @@
     shadow = host.attachShadow({ mode: "open" });
     const style = document.createElement("style");
     style.textContent = `
-      .ytdl-button { position:fixed; display:none; pointer-events:auto; border:1px solid rgba(255,255,255,.28);
-        border-radius:7px; padding:8px 11px; color:#fff; background:#d9272e; font:600 12px/1.2 Arial,sans-serif;
-        box-shadow:0 2px 10px rgba(0,0,0,.38); cursor:pointer; white-space:nowrap; z-index:2147483647; }
-      .ytdl-button:hover { background:#b91f26; }
-      .ytdl-button:disabled { opacity:.7; cursor:wait; }
+      .ytdl-button { position:fixed; display:none; pointer-events:auto; white-space:nowrap; z-index:2147483647; }
+      .ytdl-main { border:1px solid rgba(255,255,255,.28); border-radius:7px; padding:8px 11px; color:#fff;
+        background:#d9272e; font:600 12px/1.2 Arial,sans-serif; box-shadow:0 2px 10px rgba(0,0,0,.38);
+        cursor:pointer; white-space:nowrap; }
+      .ytdl-main:hover, .ytdl-button.open .ytdl-main { background:#b91f26; }
+      .ytdl-main:disabled { opacity:.7; cursor:wait; }
+      .ytdl-menu { position:absolute; top:calc(100% + 4px); right:0; min-width:100%; display:none;
+        flex-direction:column; background:#202124; border:1px solid rgba(255,255,255,.2); border-radius:7px;
+        box-shadow:0 4px 14px rgba(0,0,0,.5); overflow:hidden; }
+      .ytdl-button.open .ytdl-menu { display:flex; }
+      .ytdl-opt { border:0; background:transparent; color:#fff; text-align:left; padding:9px 14px;
+        font:600 12px/1.2 Arial,sans-serif; cursor:pointer; white-space:nowrap; }
+      .ytdl-opt:hover { background:#d9272e; }
+      .ytdl-opt:disabled { opacity:.6; cursor:wait; }
       .ytdl-toast { position:fixed; right:16px; bottom:16px; padding:9px 12px; border-radius:7px;
         background:#202124; color:white; font:13px Arial,sans-serif; box-shadow:0 2px 10px #0006; display:none; }
     `;
@@ -104,21 +118,26 @@
     };
   }
 
+  function hideButton(button) {
+    button.style.display = "none";
+    setMenuOpen(button, false);
+  }
+
   function positionButton(video, button) {
     const yt = youTubeInfo(video);
-    if (yt && !yt.show) { button.style.display = "none"; return; }
-    if (!isVisible(video)) { button.style.display = "none"; return; }
+    if (yt && !yt.show) { hideButton(button); return; }
+    if (!isVisible(video)) { hideButton(button); return; }
     const playing = !video.paused && !video.ended;
-    const overButton = button.matches(":hover");
+    const overButton = button.matches(":hover") || button.classList.contains("open");
     let rect;
     if (yt) {
       // Follow YouTube's own controls: visible while paused, while the pointer is over the
       // player or the button, and while YouTube is showing its control bar.
-      if (playing && !yt.controlsVisible && !yt.hovering && !overButton) { button.style.display = "none"; return; }
+      if (playing && !yt.controlsVisible && !yt.hovering && !overButton) { hideButton(button); return; }
       rect = yt.container.getBoundingClientRect();
     } else {
       const hovering = video.matches(":hover") || overButton;
-      if (!playing && !hovering && activeVideo !== video) { button.style.display = "none"; return; }
+      if (!playing && !hovering && activeVideo !== video) { hideButton(button); return; }
       rect = video.getBoundingClientRect();
     }
     button.style.display = "block";
@@ -127,7 +146,9 @@
       const width = button.offsetWidth || 90;
       left = Math.max(6, Math.min(window.innerWidth - width - 6, rect.right - width - 14));
     } else {
-      left = Math.max(6, Math.min(window.innerWidth - 190, rect.right - 154));
+      // Same right edge as the single button had (68px in from the video's right side).
+      const width = button.offsetWidth || 86;
+      left = Math.max(6, Math.min(window.innerWidth - width - 6, rect.right - 68 - width));
     }
     const top = Math.max(6, rect.top + (yt ? 14 : 10));
     button.style.left = `${left}px`;
@@ -161,16 +182,18 @@
     };
   }
 
-  async function download(video, button) {
-    if (button.disabled) return;
-    button.disabled = true;
-    button.textContent = "Sending…";
+  async function download(video, group, option) {
+    const main = group.querySelector(".ytdl-main");
+    if (main.disabled) return;
+    main.disabled = true;
+    main.textContent = "Sending…";
     const titles = collectTitles(video);
     const payload = {
       type: "YTDL_DOWNLOAD_VIDEO",
       currentSrc: video.currentSrc || video.src || "",
       sources: Array.from(video.querySelectorAll("source")).map((s) => s.src).filter(Boolean),
       pageUrl: location.href,
+      format: option.dataset.format === "audio" ? "audio" : "video",
       videoTitle: titles.ogTitle || titles.docTitle || titles.playerTitle,
       ...titles,
     };
@@ -178,30 +201,71 @@
       const result = await chrome.runtime.sendMessage(payload);
       if (!result || !result.ok) throw new Error((result && result.error) || "Could not find a downloadable video source.");
       showToast("Sent to YTDownloader");
-      button.textContent = "Sent ✓";
-      setTimeout(() => { button.textContent = "Download"; }, 1800);
+      main.textContent = "Sent ✓";
+      setTimeout(() => { main.textContent = MAIN_LABEL; }, 1800);
     } catch (error) {
       showToast(error && error.message ? error.message : "Could not contact YTDownloader.", true);
-      button.textContent = "Try again";
+      main.textContent = "Try again";
+      setTimeout(() => { main.textContent = MAIN_LABEL; }, 2500);
     } finally {
-      button.disabled = false;
+      main.disabled = false;
     }
+  }
+
+  function setMenuOpen(button, open) {
+    button.classList.toggle("open", open);
+    const main = button.querySelector(".ytdl-main");
+    if (main) main.setAttribute("aria-expanded", open ? "true" : "false");
+  }
+
+  function closeMenus() {
+    for (const button of overlays.values()) setMenuOpen(button, false);
   }
 
   function attach(video) {
     if (!(video instanceof HTMLVideoElement) || attached.has(video)) return;
     attached.add(video);
     ensureHost();
-    const button = document.createElement("button");
+    // One button with a dropdown of two explicit choices, like the right-click menu: MP4 (video)
+    // and MP3 (audio only). They do not depend on the format last selected in the desktop app.
+    const button = document.createElement("div");
     button.className = "ytdl-button";
-    button.type = "button";
-    button.textContent = "Download";
     button.title = BUTTON_LABEL;
-    button.addEventListener("pointerdown", (event) => { event.preventDefault(); event.stopPropagation(); }, true);
-    button.addEventListener("click", (event) => {
-      event.preventDefault(); event.stopPropagation();
-      void download(video, button);
+    const main = document.createElement("button");
+    main.className = "ytdl-main";
+    main.type = "button";
+    main.textContent = MAIN_LABEL;
+    main.setAttribute("aria-haspopup", "menu");
+    main.setAttribute("aria-expanded", "false");
+    const menu = document.createElement("div");
+    menu.className = "ytdl-menu";
+    menu.setAttribute("role", "menu");
+    const swallow = (event) => { event.preventDefault(); event.stopPropagation(); };
+    main.addEventListener("pointerdown", swallow, true);
+    main.addEventListener("click", (event) => {
+      swallow(event);
+      if (main.disabled) return;
+      const wasOpen = button.classList.contains("open");
+      closeMenus();
+      if (!wasOpen) setMenuOpen(button, true);
     }, true);
+    for (const [format, label, hint] of FORMAT_OPTIONS) {
+      const option = document.createElement("button");
+      option.className = "ytdl-opt";
+      option.type = "button";
+      option.setAttribute("role", "menuitem");
+      option.dataset.format = format;
+      option.textContent = label;
+      option.title = hint;
+      option.addEventListener("pointerdown", swallow, true);
+      option.addEventListener("click", (event) => {
+        swallow(event);
+        setMenuOpen(button, false);
+        void download(video, button, option);
+      }, true);
+      menu.append(option);
+    }
+    button.append(main, menu);
     shadow.append(button);
     overlays.set(video, button);
     const controller = new AbortController();
@@ -248,6 +312,14 @@
   document.addEventListener("play", (event) => {
     if (event.target instanceof HTMLVideoElement) { activeVideo = event.target; schedulePosition(); }
   }, true);
+  // Close an open dropdown on an outside click, Escape, or when the tab loses focus.
+  document.addEventListener("pointerdown", (event) => {
+    if (host && event.composedPath && event.composedPath().includes(host)) return;
+    closeMenus();
+  }, true);
+  document.addEventListener("keydown", (event) => { if (event.key === "Escape") closeMenus(); }, true);
+  window.addEventListener("blur", closeMenus);
+
   // Keep the button aligned with moving/resizing players while playback is active.
   setInterval(() => {
     if (IS_YOUTUBE_HOST ? overlays.size > 0 :
