@@ -160,6 +160,32 @@ function isHttpUrl(value) {
   return typeof value === "string" && /^https?:\/\//i.test(value);
 }
 
+// True for a page/frame that is served from youtube.com (including embeds and music.youtube.com).
+function isYouTubePageUrl(value) {
+  try {
+    const url = new URL(value);
+    const host = url.hostname.toLowerCase();
+    return url.protocol === "https:" && (host === "youtube.com" || host.endsWith(".youtube.com"));
+  } catch {
+    return false;
+  }
+}
+
+function tidyTitle(value) {
+  return typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, 200) : "";
+}
+
+// File-name title for downloads of external media. Priority: og:title, the page title,
+// the player's own title. (The desktop app tries yt-dlp's title before any of these.)
+// `tabTitle` is the top-level document.title, which is the better page title for embedded players.
+function pickTitle({ ogTitle, tabTitle, docTitle, playerTitle }) {
+  for (const candidate of [ogTitle, tabTitle, docTitle, playerTitle]) {
+    const title = tidyTitle(candidate);
+    if (title) return title;
+  }
+  return "";
+}
+
 // Runs in the frame containing the clicked video. It deliberately reads only the current
 // document's media elements and Resource Timing entries; it does not inspect unrelated tabs.
 function discoverPageMedia() {
@@ -238,10 +264,21 @@ function discoverPageMedia() {
   }
 
   candidates.sort((a, b) => b.score - a.score);
+
+  // Titles for naming the file; many HLS/DASH manifests have only generic names.
+  const tidy = (value) => (typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, 200) : "");
+  const meta = document.querySelector('meta[property="og:title"], meta[name="og:title"]');
+  const mainVideo = visibleVideos.length ? visibleVideos[0].video : null;
   return {
     pageUrl: location.href,
     candidates: candidates.slice(0, 12),
     videoCount: videos.length,
+    ogTitle: tidy(meta && meta.getAttribute("content")),
+    docTitle: tidy(document.title),
+    playerTitle: mainVideo
+      ? tidy(mainVideo.getAttribute("title") || mainVideo.getAttribute("aria-label") ||
+          mainVideo.getAttribute("data-title") || "")
+      : "",
   };
 }
 
@@ -324,6 +361,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const tabId = sender && sender.tab && sender.tab.id;
       const frameId = Number.isInteger(sender && sender.frameId) ? sender.frameId : 0;
       if (!Number.isInteger(tabId)) throw new Error("Could not identify the browser tab.");
+
+      // YouTube players do not expose a downloadable media URL (the <video> uses a blob: URL), so
+      // use the same page-URL workflow as the right-click menu: yt-dlp resolves the video itself,
+      // names the file from its title and handles playlists exactly as before.
+      const youtubePage = [message.pageUrl, sender && sender.url].find(isYouTubePageUrl);
+      if (youtubePage) {
+        if (!youtubePlaylistInfo(youtubePage).hasVideo) {
+          throw new Error("Open a YouTube video first, then try again.");
+        }
+        await sendToApp(prepareYouTubeDownloadUrl(youtubePage, "video"));
+        await flashBadge("OK", "#1e8e3e");
+        sendResponse({ ok: true });
+        return;
+      }
+
       const discovery = await discoverMediaInFrame(tabId, frameId);
       const observedPlaylist = await getRecentPlaylist(tabId, frameId);
       const observedMedia = await getRecentDirectMedia(tabId, frameId);
@@ -349,7 +401,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       let origin = "";
       let referer = "";
       try { const page = new URL(pageUrl); if (page.protocol === "https:") { origin = page.origin; referer = page.href; } } catch {}
-      await sendToApp(targetUrl, { format: "video", media_url: true, referer, origin });
+      const title = pickTitle({
+        ogTitle: (discovery && discovery.ogTitle) || message.ogTitle,
+        tabTitle: sender && sender.tab && sender.tab.title,
+        docTitle: (discovery && discovery.docTitle) || message.docTitle || message.videoTitle,
+        playerTitle: (discovery && discovery.playerTitle) || message.playerTitle,
+      });
+      // Sites with a dedicated yt-dlp extractor (YouTube, Vimeo, ...) already get correct names.
+      const sendTitle = title && !isSupportedUrl(targetUrl);
+      await sendToApp(targetUrl, { format: "video", media_url: true, referer, origin, ...(sendTitle ? { title } : {}) });
       await flashBadge("OK", "#1e8e3e");
       sendResponse({ ok: true });
     } catch (error) {
@@ -392,7 +452,14 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         const page = new URL(fallbackPage);
         if (page.protocol === "https:") origin = page.origin;
       } catch {}
-      await sendToApp(targetUrl, { format, media_url: true, referer, origin });
+      const title = pickTitle({
+        ogTitle: discovery && discovery.ogTitle,
+        tabTitle: tab && tab.title,
+        docTitle: discovery && discovery.docTitle,
+        playerTitle: discovery && discovery.playerTitle,
+      });
+      const sendTitle = title && !isSupportedUrl(targetUrl);
+      await sendToApp(targetUrl, { format, media_url: true, referer, origin, ...(sendTitle ? { title } : {}) });
       await flashBadge("OK", "#1e8e3e");
       return;
     }

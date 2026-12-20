@@ -1,3 +1,8 @@
+Version 2.0.2
+- The floating Download button now works on YouTube (watch pages, Shorts, embeds, SPA navigation, fullscreen) and sends the normal YouTube link.
+- External-site downloads now send the page/video title so the app can name files after the video instead of master/index.m3u8.
+- Bridge API is still v6; the new title field is optional.
+
 YTDownloader browser extension (Chrome, Edge, Brave)
 
 Install while developing:

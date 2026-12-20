@@ -1,6 +1,7 @@
 //! Everything that talks to yt-dlp: building arguments, finding the tools in `bin`,
 //! running the process on a background thread and reporting progress back to the UI.
 
+use crate::filename;
 use eframe::egui;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum DownloadFormat {
@@ -157,6 +158,9 @@ pub struct Request {
     /// True when the browser extension supplied a direct media/manifest URL.
     /// Such URLs may provide MPEG-TS or another non-MP4 format.
     pub media_url: bool,
+    /// Page/video title supplied by the extension (og:title, page title or player title).
+    /// Only used to name downloads of external media URLs, never YouTube downloads.
+    pub title: Option<String>,
 }
 
 pub enum Message {
@@ -171,6 +175,7 @@ pub enum Message {
 /// Starts the download on a background thread. Results arrive through `sender`.
 pub fn spawn(request: Request, sender: Sender<Message>, ctx: egui::Context) {
     thread::spawn(move || {
+        let mut request = request;
         let output_folder = request.output_folder.clone();
         let temp_dir = match create_download_temp_dir(&output_folder) {
             Ok(path) => path,
@@ -183,11 +188,57 @@ pub fn spawn(request: Request, sender: Sender<Message>, ctx: egui::Context) {
                 return;
             }
         };
-        let args = build_args(&request, &temp_dir);
         let report = |message: Message| {
             let _ = sender.send(message);
             ctx.request_repaint(); // wake the UI so it picks the message up
         };
+        // The "download playlists" setting only means something when the link really is a playlist.
+        // For a single video, a playlist folder template would create a folder named `NA`.
+        // YouTube links are decided from the URL itself in the app; for other sites ask yt-dlp.
+        // If it cannot tell, keep the user's setting exactly as before.
+        if request.playlist && !looks_like_youtube(&request.url) {
+            report(Message::Progress {
+                text: "Checking whether the link is a playlist…".to_owned(),
+                fraction: None,
+            });
+            if probe_is_playlist(&request) == Some(false) {
+                request.playlist = false;
+            }
+        }
+        // External media URLs (HLS/DASH manifests and direct files on unlisted domains) usually have
+        // generic names such as master.m3u8, so pick a meaningful file name for them. YouTube and the
+        // other yt-dlp-supported sites, and playlists, keep yt-dlp's own `%(title)s` naming exactly
+        // as before.
+        // The reservation guard stays alive until this download ends, so two downloads with the
+        // same title can never pick the same file name.
+        let mut _name_reservation = None;
+        let output_name = if request.media_url
+            && !request.playlist
+            && !crate::local_server::is_known_site_url(&request.url)
+        {
+            report(Message::Progress {
+                text: "Reading the video title…".to_owned(),
+                fraction: None,
+            });
+            let probed = probe_title(&request);
+            let unix_seconds = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let stem = filename::choose_output_stem(
+                probed.as_deref(),
+                request.title.as_deref(),
+                &request.url,
+                unix_seconds,
+            );
+            let (stem, reservation) =
+                filename::reserve_unique_stem(Path::new(&output_folder), &stem);
+            _name_reservation = Some(reservation);
+            Some(stem)
+        } else {
+            None
+        };
+        let args = build_args_named(&request, &temp_dir, output_name.as_deref());
         let outcome = run(&args, &report);
         let outcome = match outcome {
             Message::Done { ok, text, .. } => {
@@ -216,7 +267,16 @@ pub fn spawn(request: Request, sender: Sender<Message>, ctx: egui::Context) {
     });
 }
 
+/// Arguments with yt-dlp's default `%(title)s` naming (used by tests and by every download that
+/// does not get a custom output name).
+#[cfg(test)]
 fn build_args(request: &Request, temp_dir: &Path) -> Vec<String> {
+    build_args_named(request, temp_dir, None)
+}
+
+/// `output_name` is a ready-to-use file name stem (already sanitized and made unique). When it is
+/// `None`, yt-dlp names the file from the video title as before.
+fn build_args_named(request: &Request, temp_dir: &Path, output_name: Option<&str>) -> Vec<String> {
     let mut args = vec![request.url.clone()];
     // Be explicit: yt-dlp otherwise infers playlist behavior from the URL. This keeps
     // single-video downloads stable and makes the user's playlist choice deterministic.
@@ -274,6 +334,9 @@ fn build_args(request: &Request, temp_dir: &Path) -> Vec<String> {
     // absolute path, so home: and temp: must be configured explicitly below.
     let output_template = if request.playlist {
         "%(playlist_title)s/%(playlist_index)03d - %(title)s.%(ext)s".to_owned()
+    } else if let Some(name) = output_name {
+        // `%` starts an output-template field in yt-dlp, so a literal one must be doubled.
+        format!("{}.%(ext)s", name.replace('%', "%%"))
     } else {
         "%(title)s.%(ext)s".to_owned()
     };
@@ -288,6 +351,134 @@ fn build_args(request: &Request, temp_dir: &Path) -> Vec<String> {
     }
     args
 }
+
+fn looks_like_youtube(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.contains("youtube.com/") || lower.contains("youtu.be/")
+}
+
+/// True for a YouTube link that points at exactly one video and carries no playlist id
+/// (`watch?v=ID`, `youtu.be/ID`, `/shorts/ID`, `/live/ID`, `/embed/ID`). Such a link can never be
+/// a playlist download, whatever the "download playlists" setting says. A link that also has a
+/// `list=` parameter is not single: the person chose between video and playlist elsewhere.
+pub fn is_single_youtube_video_url(url: &str) -> bool {
+    if !looks_like_youtube(url) {
+        return false;
+    }
+    let lower = url.to_ascii_lowercase();
+    let has_video_path = ["youtu.be/", "/shorts/", "/live/", "/embed/", "/v/"]
+        .iter()
+        .any(|marker| lower.contains(marker));
+    let query = url.split_once('?').map_or("", |(_, query)| query.split('#').next().unwrap_or(query));
+    let (mut has_list, mut has_video) = (false, has_video_path);
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        match key.to_ascii_lowercase().as_str() {
+            "list" if !value.is_empty() => has_list = true,
+            "v" if !value.is_empty() => has_video = true,
+            _ => {}
+        }
+    }
+    has_video && !has_list
+}
+
+/// Asks yt-dlp for the video's title without downloading anything, using the same Referer, Origin
+/// and cookie settings as the real download. Returns None when it cannot find a title in time.
+/// (The result may still be a generic name such as "master"; the caller decides what to use.)
+fn probe_title(request: &Request) -> Option<String> {
+    let output = run_probe(request, &["--no-playlist", "--print", "%(title)s"])?;
+    output
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+}
+
+/// Tells whether a non-YouTube link really is a playlist, so that a single video is never put in
+/// a playlist folder. yt-dlp is asked for the playlist title (or id) of the first entry only:
+/// - `Some(true)`  : the link is a playlist (a title or id was printed)
+/// - `Some(false)` : the link is a single video (nothing printed)
+/// - `None`        : yt-dlp could not tell (error or timeout); the caller keeps the user's setting
+fn probe_is_playlist(request: &Request) -> Option<bool> {
+    let output = run_probe(
+        request,
+        &[
+            "--yes-playlist",
+            "--flat-playlist",
+            "--playlist-items",
+            "1",
+            "--print",
+            "%(playlist_title,playlist_id|)s",
+        ],
+    )?;
+    Some(
+        output
+            .lines()
+            .map(str::trim)
+            .any(|line| !line.is_empty() && !line.eq_ignore_ascii_case("NA")),
+    )
+}
+
+/// Runs a short, download-free yt-dlp query with the request's Referer/Origin/cookie settings and
+/// returns its stdout. None when yt-dlp is missing, fails or exceeds `TITLE_PROBE_TIMEOUT`.
+fn run_probe(request: &Request, extra_args: &[&str]) -> Option<String> {
+    let bin_dir = bundled_bin_dir()?;
+    let yt_dlp = bundled_tool(&bin_dir, "yt-dlp")?;
+    let mut command = new_command(yt_dlp);
+    add_bin_to_path(&mut command, &bin_dir);
+    command
+        .arg(&request.url)
+        .args(["--skip-download", "--no-warnings", "--no-progress", "--encoding", "utf-8"])
+        .args(extra_args);
+    if let Some(referer) = request.referer.as_deref().filter(|value| !value.is_empty()) {
+        command.args(["--referer", referer]);
+    }
+    if let Some(origin) = request.origin.as_deref().filter(|value| !value.is_empty()) {
+        command.args(["--add-headers", &format!("Origin: {origin}")]);
+    }
+    if request.cookies == CookieBrowser::File {
+        let path = request.cookies_file.trim().trim_matches('"');
+        if !path.is_empty() {
+            command.args(["--cookies", path]);
+        }
+    } else if let Some(browser) = request.cookies.arg() {
+        command.args(["--cookies-from-browser", browser]);
+    }
+    command
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout.read_to_end(&mut bytes);
+        String::from_utf8_lossy(&bytes).into_owned()
+    });
+
+    // A slow or blocked probe must never hold up the real download for long.
+    let deadline = Instant::now() + TITLE_PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    reader.join().ok()
+}
+
+const TITLE_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 static TEMP_RUN_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -578,6 +769,7 @@ mod tests {
             referer: Some("https://anisrc.com/anilist/21/1180/sub?autoplay=1".to_owned()),
             origin: Some("https://anisrc.com".to_owned()),
             media_url: false,
+            title: None,
         }
     }
 
@@ -706,6 +898,88 @@ mod tests {
         );
         assert_ne!(first, second);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn external_media_uses_chosen_file_name_and_escapes_percent() {
+        let mut request = request(false, DownloadFormat::Video);
+        request.url = "https://cdn.example.org/hls/master.m3u8".to_owned();
+        request.media_url = true;
+        let args = build_args_named(
+            &request,
+            Path::new(r"C:\Downloads\Video\.temp\test"),
+            Some("100% Real Title (2)"),
+        );
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "-o" && pair[1] == "100%% Real Title (2).%(ext)s"));
+        // Everything else about external downloads is unchanged.
+        assert!(args.iter().any(|arg| arg == "--hls-use-mpegts"));
+        assert!(args.windows(2).any(|pair| pair[0] == "--concurrent-fragments" && pair[1] == "4"));
+        assert!(args.windows(2).any(|pair| pair[0] == "--paths" && pair[1] == r"home:C:\Downloads\Video"));
+    }
+
+    #[test]
+    fn youtube_and_playlist_naming_ignores_any_output_name() {
+        let youtube = build_args_named(
+            &request(false, DownloadFormat::Video),
+            Path::new(r"C:\Downloads\Video\.temp\test"),
+            None,
+        );
+        assert!(youtube.windows(2).any(|pair| pair[0] == "-o" && pair[1] == "%(title)s.%(ext)s"));
+        let playlist = build_args_named(
+            &request(true, DownloadFormat::Video),
+            Path::new(r"C:\Downloads\Video\.temp\test"),
+            Some("ignored"),
+        );
+        assert!(playlist.iter().any(|arg| arg.starts_with("%(playlist_title)s/")));
+        assert!(!playlist.iter().any(|arg| arg.contains("ignored")));
+    }
+
+    #[test]
+    fn single_youtube_links_are_never_playlists() {
+        for url in [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=30s",
+            "https://youtu.be/dQw4w9WgXcQ",
+            "https://youtu.be/dQw4w9WgXcQ?t=5",
+            "https://www.youtube.com/shorts/abc123",
+            "https://www.youtube.com/live/abc123",
+            "https://www.youtube.com/embed/abc123",
+            "https://music.youtube.com/watch?v=abc123",
+        ] {
+            assert!(is_single_youtube_video_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn playlists_and_other_links_are_not_treated_as_single_youtube_videos() {
+        for url in [
+            "https://www.youtube.com/playlist?list=PL123",
+            "https://www.youtube.com/watch?v=abc123&list=PL123",
+            "https://youtu.be/abc123?list=PL123",
+            "https://www.youtube.com/@somechannel/videos",
+            "https://www.youtube.com/watch?list=PL123",
+            "https://vimeo.com/123",
+            "https://cdn.example.org/master.m3u8",
+        ] {
+            assert!(!is_single_youtube_video_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn playlist_template_is_only_used_for_playlist_requests_in_both_formats() {
+        for format in [DownloadFormat::Video, DownloadFormat::Audio] {
+            let single = build_args(&request(false, format), Path::new(r"C:\Downloads\.temp\t"));
+            assert!(single.iter().any(|arg| arg == "--no-playlist"));
+            assert!(single.windows(2).any(|pair| pair[0] == "-o" && pair[1] == "%(title)s.%(ext)s"));
+            assert!(!single.iter().any(|arg| arg.contains("playlist_title")));
+            assert!(!single.iter().any(|arg| arg == "--windows-filenames"));
+            let all = build_args(&request(true, format), Path::new(r"C:\Downloads\.temp\t"));
+            assert!(all.iter().any(|arg| arg == "--yes-playlist"));
+            assert!(all.iter().any(|arg| arg == "%(playlist_title)s/%(playlist_index)03d - %(title)s.%(ext)s"));
+            assert!(all.iter().any(|arg| arg == "--windows-filenames"));
+        }
     }
 
     #[test]

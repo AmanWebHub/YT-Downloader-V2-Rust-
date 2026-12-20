@@ -81,6 +81,9 @@ pub struct Incoming {
     pub referer: Option<String>,
     pub origin: Option<String>,
     pub media_url: bool,
+    /// Optional video/page title from the extension (API v6 stays compatible: older
+    /// extensions simply never send it). Only used to name external media downloads.
+    pub title: Option<String>,
 }
 
 /// A folder chosen in the Windows folder window, with the video it was chosen for. The popup closes
@@ -339,6 +342,7 @@ fn parse_download(body: &str) -> Result<Incoming, &'static str> {
                 referer: None,
                 origin: None,
                 media_url: false,
+                title: None,
             })
         } else {
             Err(BAD_LINK)
@@ -385,6 +389,15 @@ fn parse_download(body: &str) -> Result<Incoming, &'static str> {
             else { Err("Invalid Origin URL.") }
         }).transpose()?;
 
+    // Optional and never an error: a malformed title is simply ignored so that an otherwise
+    // valid download request still goes through.
+    let title = match value.get("title") {
+        Some(Value::String(text)) => {
+            Some(crate::filename::clean_browser_title(text)).filter(|text| !text.is_empty())
+        }
+        _ => None,
+    };
+
     Ok(Incoming {
         url: url.to_owned(),
         format,
@@ -393,6 +406,7 @@ fn parse_download(body: &str) -> Result<Incoming, &'static str> {
         referer,
         origin,
         media_url: is_media_url,
+        title,
     })
 }
 
@@ -437,6 +451,12 @@ pub fn focus_running_instance() -> bool {
     let _ = stream.read_to_end(&mut bytes);
     let response = String::from_utf8_lossy(&bytes);
     response.starts_with("HTTP/1.1 200") && response.contains("YTDownloader")
+}
+
+/// True for an https link on one of the sites yt-dlp has its own extractor for (YouTube,
+/// Facebook, Vimeo, ...). Those downloads keep yt-dlp's own `%(title)s` file naming.
+pub fn is_known_site_url(url: &str) -> bool {
+    is_allowed_link(url)
 }
 
 fn is_allowed_link(url: &str) -> bool {
@@ -596,5 +616,32 @@ mod download_url_validation_tests {
         assert!(parse_download(r#"{"url":"https://cdn.example.org/movie.mp4","format":"video"}"#).is_err());
         assert!(parse_download(r#"{"url":"https://cdn.example.org/movie.m3u8","media_url":true,"referer":"javascript:alert(1)"}"#).is_err());
         assert!(parse_download(r#"{"url":"https://cdn.example.org/movie.m3u8","media_url":true,"origin":"https://anisrc.com/path"}"#).is_err());
+    }
+
+    #[test]
+    fn known_sites_keep_ytdlp_naming_but_cdn_urls_do_not() {
+        use super::is_known_site_url;
+        assert!(is_known_site_url("https://www.youtube.com/watch?v=abc"));
+        assert!(is_known_site_url("https://youtu.be/abc"));
+        assert!(is_known_site_url("https://vimeo.com/123"));
+        assert!(!is_known_site_url("https://cdn.example.org/hls/master.m3u8"));
+        assert!(!is_known_site_url("https://notyoutube.com/watch?v=abc"));
+        assert!(!is_known_site_url("https://youtube.com.evil.example/watch?v=abc"));
+    }
+
+    #[test]
+    fn optional_title_is_accepted_cleaned_and_never_required() {
+        let with_title = parse_download(r#"{"url":"https://cdn.example.org/master.m3u8","media_url":true,"title":"  My \n Show\t- Ep 1  "}"#).unwrap();
+        assert_eq!(with_title.title.as_deref(), Some("My Show - Ep 1"));
+        // Older extensions send no title at all.
+        let without = parse_download(r#"{"url":"https://cdn.example.org/master.m3u8","media_url":true}"#).unwrap();
+        assert!(without.title.is_none());
+        // Empty or wrongly typed titles are ignored, not rejected.
+        let empty = parse_download(r#"{"url":"https://cdn.example.org/master.m3u8","media_url":true,"title":"   "}"#).unwrap();
+        assert!(empty.title.is_none());
+        let wrong_type = parse_download(r#"{"url":"https://cdn.example.org/master.m3u8","media_url":true,"title":42}"#).unwrap();
+        assert!(wrong_type.title.is_none());
+        // Plain-link requests from very old extensions still work.
+        assert!(parse_download("https://www.youtube.com/watch?v=abc").unwrap().title.is_none());
     }
 }

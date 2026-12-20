@@ -56,6 +56,7 @@ pub struct DownloadApp {
     pending_extension_referer: Option<String>,
     pending_extension_origin: Option<String>,
     pending_extension_media_url: Option<String>,
+    pending_extension_title: Option<String>,
     pending_extension_auto_start: Option<Instant>,
     pub auto_start_from_browser: bool,
     pub keep_in_tray: bool,
@@ -139,6 +140,7 @@ impl DownloadApp {
             pending_extension_referer: None,
             pending_extension_origin: None,
             pending_extension_media_url: None,
+            pending_extension_title: None,
             pending_extension_auto_start: None,
             auto_start_from_browser: true,
             keep_in_tray: true,
@@ -300,6 +302,9 @@ impl DownloadApp {
         if self.downloading {
             return;
         }
+        // A plain single-video YouTube link is never a playlist, even with "download playlists"
+        // on; otherwise yt-dlp would put it in a playlist folder named `NA`.
+        let playlist = playlist && !crate::downloader::is_single_youtube_video_url(&url);
 
         let is_extension_media_url = self
             .pending_extension_media_url
@@ -316,6 +321,9 @@ impl DownloadApp {
             referer: self.pending_extension_referer.take(),
             origin: self.pending_extension_origin.take(),
             media_url: is_extension_media_url,
+            // Only consulted for extension media URLs; always consumed so it cannot leak
+            // into a later manual download.
+            title: self.pending_extension_title.take(),
         };
 
         self.downloading = true;
@@ -405,6 +413,7 @@ impl DownloadApp {
             self.url = incoming.url;
             self.pending_extension_referer = incoming.referer;
             self.pending_extension_origin = incoming.origin;
+            self.pending_extension_title = incoming.title;
             // Format and quality chosen in the extension popup stay as the app's current choices.
             if let Some(format) = incoming.format {
                 self.format = format;

@@ -3,6 +3,7 @@
 
 mod app;
 mod downloader;
+mod filename;
 mod icon;
 mod local_server;
 mod screenshot;

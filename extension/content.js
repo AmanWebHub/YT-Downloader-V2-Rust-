@@ -2,8 +2,12 @@
   "use strict";
   const HOST_ID = "__ytdownloader_overlay_host__";
   const BUTTON_LABEL = "Download with YTDownloader";
+  // youtube.com and its subdomains (www., m., music.) host the player themselves. youtu.be only
+  // redirects, so it never shows a player.
+  const IS_YOUTUBE_HOST = /(?:^|\.)youtube\.com$/i.test(location.hostname);
   const attached = new WeakSet();
   const overlays = new Map();
+  const cleanups = new Map();
   let host = null;
   let shadow = null;
   let activeVideo = null;
@@ -29,7 +33,23 @@
     const toast = document.createElement("div");
     toast.className = "ytdl-toast";
     shadow.append(toast);
-    document.documentElement.append(host);
+    hostParent().append(host);
+  }
+
+  // Normally the overlay lives on <html>. Elements in fullscreen are drawn in the browser's top
+  // layer, so on YouTube the overlay moves into the fullscreen element while it is fullscreen.
+  function hostParent() {
+    if (IS_YOUTUBE_HOST) {
+      const fullscreen = document.fullscreenElement;
+      if (fullscreen && !(fullscreen instanceof HTMLVideoElement) && fullscreen.appendChild) return fullscreen;
+    }
+    return document.documentElement;
+  }
+
+  function relocateHost() {
+    if (!host || !host.isConnected) return;
+    const parent = hostParent();
+    if (host.parentNode !== parent) parent.append(host);
   }
 
   function showToast(message, error = false) {
@@ -50,15 +70,66 @@
       style.visibility !== "hidden" && Number(style.opacity || 1) > 0;
   }
 
+  // ---- YouTube ----------------------------------------------------------------------------
+  // YouTube draws its own controls in sibling layers on top of <video>, so the video element is
+  // never :hover and its player container is what must be tracked. The video element itself is
+  // not touched or wrapped: the button stays in this extension's own overlay.
+  const YT_NOT_MAIN_PLAYER =
+    "ytd-video-preview, ytd-miniplayer, ytd-thumbnail, ytd-moving-thumbnail-renderer, " +
+    "ytd-rich-item-renderer, ytd-grid-video-renderer, ytd-compact-video-renderer, " +
+    "ytd-video-renderer, ytd-playlist-panel-video-renderer";
+
+  function isYouTubeVideoPage() {
+    const path = location.pathname;
+    return path === "/watch" || /^\/(?:shorts|live|embed|v)\/[^/]+/.test(path);
+  }
+
+  // null  -> not a YouTube page/player we handle differently
+  // {show:false} -> a video element that must not get a button (hover preview, miniplayer, ...)
+  function youTubeInfo(video) {
+    if (!IS_YOUTUBE_HOST) return null;
+    if (!isYouTubeVideoPage()) return { show: false };
+    if (video.closest(YT_NOT_MAIN_PLAYER)) return { show: false };
+    const container = video.closest(".html5-video-player") || video.closest("#movie_player");
+    if (!container) return { show: false };
+    // Shorts keep several players in a list; only the active one is the video being watched.
+    const reel = video.closest("ytd-reel-video-renderer");
+    if (reel && !reel.hasAttribute("is-active")) return { show: false };
+    const classes = container.classList;
+    return {
+      show: true,
+      container,
+      controlsVisible: !classes.contains("ytp-autohide") && !classes.contains("ytp-hide-controls"),
+      hovering: container.matches(":hover"),
+    };
+  }
+
   function positionButton(video, button) {
+    const yt = youTubeInfo(video);
+    if (yt && !yt.show) { button.style.display = "none"; return; }
     if (!isVisible(video)) { button.style.display = "none"; return; }
-    const rect = video.getBoundingClientRect();
     const playing = !video.paused && !video.ended;
-    const hovering = video.matches(":hover") || button.matches(":hover");
-    if (!playing && !hovering && activeVideo !== video) { button.style.display = "none"; return; }
+    const overButton = button.matches(":hover");
+    let rect;
+    if (yt) {
+      // Follow YouTube's own controls: visible while paused, while the pointer is over the
+      // player or the button, and while YouTube is showing its control bar.
+      if (playing && !yt.controlsVisible && !yt.hovering && !overButton) { button.style.display = "none"; return; }
+      rect = yt.container.getBoundingClientRect();
+    } else {
+      const hovering = video.matches(":hover") || overButton;
+      if (!playing && !hovering && activeVideo !== video) { button.style.display = "none"; return; }
+      rect = video.getBoundingClientRect();
+    }
     button.style.display = "block";
-    const left = Math.max(6, Math.min(window.innerWidth - 190, rect.right - 154));
-    const top = Math.max(6, rect.top + 10);
+    let left;
+    if (yt) {
+      const width = button.offsetWidth || 90;
+      left = Math.max(6, Math.min(window.innerWidth - width - 6, rect.right - width - 14));
+    } else {
+      left = Math.max(6, Math.min(window.innerWidth - 190, rect.right - 154));
+    }
+    const top = Math.max(6, rect.top + (yt ? 14 : 10));
     button.style.left = `${left}px`;
     button.style.top = `${top}px`;
   }
@@ -67,20 +138,41 @@
     if (raf) return;
     raf = requestAnimationFrame(() => {
       raf = 0;
-      for (const [video, button] of overlays) positionButton(video, button);
+      for (const [video, button] of overlays) {
+        if (!video.isConnected) { detach(video, button); continue; }
+        positionButton(video, button);
+      }
     });
+  }
+
+  function tidy(value) {
+    return typeof value === "string" ? value.replace(/\s+/g, " ").trim().slice(0, 200) : "";
+  }
+
+  // Titles the desktop app can use to name the file when the media URL itself is generic
+  // (master.m3u8, index.m3u8, ...). Priority: og:title, document.title, then the player's own title.
+  function collectTitles(video) {
+    const meta = document.querySelector('meta[property="og:title"], meta[name="og:title"]');
+    return {
+      ogTitle: tidy(meta && meta.getAttribute("content")),
+      docTitle: tidy(document.title),
+      playerTitle: tidy(video.getAttribute("title") || video.getAttribute("aria-label") ||
+        video.getAttribute("data-title") || ""),
+    };
   }
 
   async function download(video, button) {
     if (button.disabled) return;
     button.disabled = true;
     button.textContent = "Sending…";
+    const titles = collectTitles(video);
     const payload = {
       type: "YTDL_DOWNLOAD_VIDEO",
       currentSrc: video.currentSrc || video.src || "",
       sources: Array.from(video.querySelectorAll("source")).map((s) => s.src).filter(Boolean),
       pageUrl: location.href,
-      videoTitle: document.title || "",
+      videoTitle: titles.ogTitle || titles.docTitle || titles.playerTitle,
+      ...titles,
     };
     try {
       const result = await chrome.runtime.sendMessage(payload);
@@ -112,16 +204,32 @@
     }, true);
     shadow.append(button);
     overlays.set(video, button);
-    video.addEventListener("play", () => { activeVideo = video; schedulePosition(); });
-    video.addEventListener("pause", schedulePosition);
-    video.addEventListener("ended", schedulePosition);
-    video.addEventListener("mouseenter", () => { activeVideo = video; schedulePosition(); });
-    video.addEventListener("mouseleave", () => { if (video.paused || video.ended) activeVideo = null; schedulePosition(); });
+    const controller = new AbortController();
+    const listen = (name, handler) => video.addEventListener(name, handler, { signal: controller.signal });
+    listen("play", () => { activeVideo = video; schedulePosition(); });
+    listen("pause", schedulePosition);
+    listen("ended", schedulePosition);
+    listen("mouseenter", () => { activeVideo = video; schedulePosition(); });
+    listen("mouseleave", () => { if (video.paused || video.ended) activeVideo = null; schedulePosition(); });
+    let resizeObserver = null;
     if (typeof ResizeObserver !== "undefined") {
-      const observer = new ResizeObserver(schedulePosition);
-      observer.observe(video);
+      resizeObserver = new ResizeObserver(schedulePosition);
+      resizeObserver.observe(video);
     }
+    cleanups.set(video, () => { controller.abort(); if (resizeObserver) resizeObserver.disconnect(); });
     positionButton(video, button);
+  }
+
+  // The player was removed or replaced: drop its button and listeners. If the same element is
+  // re-inserted later, the MutationObserver attaches it again from scratch.
+  function detach(video, button) {
+    button.remove();
+    overlays.delete(video);
+    attached.delete(video);
+    const cleanup = cleanups.get(video);
+    cleanups.delete(video);
+    if (cleanup) cleanup();
+    if (activeVideo === video) activeVideo = null;
   }
 
   function scan(root = document) {
@@ -142,6 +250,21 @@
   }, true);
   // Keep the button aligned with moving/resizing players while playback is active.
   setInterval(() => {
-    if ([...overlays.keys()].some((video) => !video.paused && !video.ended)) schedulePosition();
+    if (IS_YOUTUBE_HOST ? overlays.size > 0 :
+        [...overlays.keys()].some((video) => !video.paused && !video.ended)) schedulePosition();
   }, 350);
+
+  if (IS_YOUTUBE_HOST) {
+    // YouTube is a single-page app: moving between videos does not reload this script. These
+    // events (and the MutationObserver above) re-scan for the possibly replaced <video> element.
+    const rescan = () => { scan(); schedulePosition(); };
+    for (const name of ["yt-navigate-start", "yt-navigate-finish", "yt-page-data-updated", "popstate"]) {
+      window.addEventListener(name, rescan, true);
+    }
+    // Late-created players that no mutation reported (e.g. moved between containers).
+    setInterval(() => { if (isYouTubeVideoPage()) scan(); }, 2000);
+    // Show the control bar's state changes (autohide) without waiting for the next poll.
+    window.addEventListener("mousemove", schedulePosition, { capture: true, passive: true });
+    document.addEventListener("fullscreenchange", () => { relocateHost(); schedulePosition(); });
+  }
 })();
