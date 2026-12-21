@@ -64,3 +64,9 @@ Browser-extension media URLs are handled separately from ordinary website URLs. 
 - No output-container conversion option was added: direct MKV sources are passed to yt-dlp as supplied.
 
 See [FLOATING_DOWNLOAD_MKV_TESTING.md](FLOATING_DOWNLOAD_MKV_TESTING.md) for installation and testing steps.
+
+## V2.0.5 notes
+
+- Unknown websites use the in-player Download button or the video context menu for universal media discovery; the popup remains the page-link workflow for configured yt-dlp-supported sites.
+- Detected HLS manifest URLs use FFmpeg as yt-dlp's external downloader for both video and MP3 extraction. Direct media files do not receive HLS-only options.
+- When no media source is found, the extension no longer sends the webpage URL as a fake direct-media URL.

@@ -192,11 +192,14 @@ pub fn spawn(request: Request, sender: Sender<Message>, ctx: egui::Context) {
             let _ = sender.send(message);
             ctx.request_repaint(); // wake the UI so it picks the message up
         };
-        // The "download playlists" setting only means something when the link really is a playlist.
-        // For a single video, a playlist folder template would create a folder named `NA`.
-        // YouTube links are decided from the URL itself in the app; for other sites ask yt-dlp.
-        // If it cannot tell, keep the user's setting exactly as before.
-        if request.playlist && !looks_like_youtube(&request.url) {
+        // A discovered media URL is one stream, not a yt-dlp playlist page. Never probe an HLS
+        // manifest for playlist metadata or let the user's playlist preference create an `NA`
+        // folder / suppress the custom page-title filename.
+        if request.media_url {
+            request.playlist = false;
+        } else if request.playlist && !looks_like_youtube(&request.url) {
+            // YouTube links are decided from the URL itself in the app; for other supported page
+            // URLs ask yt-dlp. If it cannot tell, keep the user's setting exactly as before.
             report(Message::Progress {
                 text: "Checking whether the link is a playlist…".to_owned(),
                 fraction: None,
@@ -246,7 +249,42 @@ pub fn spawn(request: Request, sender: Sender<Message>, ctx: egui::Context) {
             None
         };
         let args = build_args_named(&request, &temp_dir, output_name.as_deref());
-        let outcome = run(&args, &report);
+        let first_outcome = run(&args, &report);
+        // Some sites expose HLS through opaque URLs that do not contain `.m3u8` or `/m3u8`,
+        // so URL-based detection cannot identify them in advance. If yt-dlp explicitly reports
+        // that its native downloader rejected a live/rolling HLS stream, retry this external-media
+        // request once with FFmpeg rather than failing immediately.
+        let outcome = if request.media_url
+            && should_retry_hls_with_ffmpeg(&first_outcome)
+            && !args.windows(2).any(|pair| pair[0] == "--downloader" && pair[1] == "ffmpeg")
+        {
+            report(Message::Progress {
+                text: "Retrying HLS stream with FFmpeg…".to_owned(),
+                fraction: None,
+            });
+            let mut retry_args = args.clone();
+            retry_args.extend([
+                "--downloader".to_owned(),
+                "ffmpeg".to_owned(),
+                "--hls-use-mpegts".to_owned(),
+            ]);
+            run(&retry_args, &report)
+        } else {
+            first_outcome
+        };
+        // The reverse case: FFmpeg refuses some playlists, typically because the segments are
+        // disguised with extensions such as .jpg or .html. yt-dlp's native downloader does not
+        // check extensions, so give it one attempt.
+        let outcome = if request.media_url && should_retry_hls_natively(&outcome) {
+            report(Message::Progress {
+                text: "FFmpeg could not read the stream. Retrying with yt-dlp's downloader…"
+                    .to_owned(),
+                fraction: None,
+            });
+            run(&native_hls_args(&args), &report)
+        } else {
+            outcome
+        };
         let outcome = match outcome {
             Message::Done { ok, text, .. } => {
                 let temp_note = if ok {
@@ -272,6 +310,44 @@ pub fn spawn(request: Request, sender: Sender<Message>, ctx: egui::Context) {
         };
         report(outcome);
     });
+}
+
+/// Whether yt-dlp failed specifically because its native HLS downloader could not handle a
+/// live/rolling stream. This is intentionally narrow: unrelated failures are never retried.
+fn should_retry_hls_with_ffmpeg(message: &Message) -> bool {
+    match message {
+        Message::Done { ok: false, text, .. } => {
+            let lower = text.to_ascii_lowercase();
+            lower.contains("live hls streams are not supported by the native downloader")
+                || lower.contains("did not get any data blocks")
+        }
+        _ => false,
+    }
+}
+
+/// Whether FFmpeg, used as the downloader, rejected the input itself.
+fn should_retry_hls_natively(message: &Message) -> bool {
+    match message {
+        Message::Done { ok: false, text, .. } => {
+            let lower = text.to_ascii_lowercase();
+            lower.contains("ffmpeg exited with code")
+                && lower.contains("invalid data found when processing input")
+        }
+        _ => false,
+    }
+}
+
+/// The same arguments, but with yt-dlp's native HLS downloader instead of FFmpeg.
+fn native_hls_args(args: &[String]) -> Vec<String> {
+    let mut retry = args.to_vec();
+    while let Some(index) = retry
+        .windows(2)
+        .position(|pair| pair[0] == "--downloader" && pair[1] == "ffmpeg")
+    {
+        retry.drain(index..index + 2);
+    }
+    retry.extend(["--downloader".to_owned(), "native".to_owned()]);
+    retry
 }
 
 /// Arguments with yt-dlp's default `%(title)s` naming (used by tests and by every download that
@@ -301,14 +377,10 @@ fn build_args_named(request: &Request, temp_dir: &Path, output_name: Option<&str
             };
             args.extend(["-f".to_owned(), selector.to_owned()]);
             if request.media_url {
-                // Do not force MP4 for HLS sources. Some sites (including AniSrc)
-                // expose MPEG-TS; yt-dlp/FFmpeg should preserve the source container.
-                // --hls-use-mpegts also keeps HLS output in a transport-stream container.
-                args.push("--hls-use-mpegts".to_owned());
-                // yt-dlp defaults to one HLS/DASH fragment at a time. Four concurrent
-                // fragment requests improve throughput without being overly aggressive
-                // toward smaller CDN servers. This is limited to extension-supplied
-                // external media URLs; normal YouTube selection/behavior is unchanged.
+                // yt-dlp's native HLS downloader cannot handle some live/rolling manifests.
+                // The HLS-specific FFmpeg downloader is selected below only when the URL is
+                // actually an HLS manifest; ordinary direct MP4/MKV links stay on normal flow.
+                // Four concurrent fragments improve throughput for native HLS/DASH downloads.
                 args.extend(["--concurrent-fragments".to_owned(), "4".to_owned()]);
             } else {
                 args.extend(["--merge-output-format".to_owned(), "mp4".to_owned()]);
@@ -319,6 +391,12 @@ fn build_args_named(request: &Request, temp_dir: &Path, output_name: Option<&str
                 ["-x", "--audio-format", "mp3", "--no-keep-video"].map(String::from),
             );
         }
+    }
+    // Apply the exact yt-dlp workaround recommended for live/rolling HLS manifests. It must
+    // also cover MP3 extraction: audio downloads use the same HLS source before FFmpeg converts it.
+    if request.media_url && is_hls_manifest_url(&request.url) {
+        args.extend(["--downloader".to_owned(), "ffmpeg".to_owned()]);
+        args.push("--hls-use-mpegts".to_owned());
     }
     if let Some(referer) = request.referer.as_deref().filter(|value| !value.is_empty()) {
         args.extend(["--referer".to_owned(), referer.to_owned()]);
@@ -388,6 +466,17 @@ fn clean_title_args(playlist: bool) -> Vec<String> {
         ]);
     }
     args
+}
+
+/// Recognizes ordinary `.m3u8` URLs and proxy routes such as `/proxy/m3u8?token=…`.
+/// Query strings are ignored so a token or filename cannot accidentally trigger HLS mode.
+fn is_hls_manifest_url(url: &str) -> bool {
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    path.ends_with(".m3u8") || path.split('/').any(|segment| segment == "m3u8")
 }
 
 fn looks_like_youtube(url: &str) -> bool {
@@ -849,6 +938,46 @@ mod tests {
     }
 
     #[test]
+    fn retries_only_the_known_native_live_hls_failure_with_ffmpeg() {
+        let hls_failure = Message::Done {
+            ok: false,
+            text: "yt-dlp stopped with exit code: 1: WARNING: Live HLS streams are not supported by the native downloader | ERROR: Did not get any data blocks".to_owned(),
+            output_folder: None,
+        };
+        assert!(should_retry_hls_with_ffmpeg(&hls_failure));
+
+        let unrelated_failure = Message::Done {
+            ok: false,
+            text: "ERROR: Unsupported URL".to_owned(),
+            output_folder: None,
+        };
+        assert!(!should_retry_hls_with_ffmpeg(&unrelated_failure));
+
+        let success = Message::Done {
+            ok: true,
+            text: "Download finished successfully.".to_owned(),
+            output_folder: None,
+        };
+        assert!(!should_retry_hls_with_ffmpeg(&success));
+    }
+
+    #[test]
+    fn ffmpeg_input_rejection_is_retried_with_the_native_downloader() {
+        let failure = Message::Done {
+            ok: false,
+            text: "Error opening input files: Invalid data found when processing input | ERROR: ffmpeg exited with code 3199971767".to_owned(),
+            output_folder: None,
+        };
+        assert!(should_retry_hls_natively(&failure));
+
+        let args = ["url", "--downloader", "ffmpeg", "--hls-use-mpegts"].map(String::from);
+        assert_eq!(
+            native_hls_args(&args),
+            ["url", "--hls-use-mpegts", "--downloader", "native"].map(String::from)
+        );
+    }
+
+    #[test]
     fn external_media_uses_available_formats_and_preserves_hls_transport_stream() {
         let mut request = request(false, DownloadFormat::Video);
         request.url = "https://cdn.example.org/proxy/m3u8?d=redacted".to_owned();
@@ -861,11 +990,60 @@ mod tests {
             .windows(2)
             .any(|pair| pair[0] == "-f" && pair[1] == "bv*+ba/b"));
         assert!(args.iter().any(|arg| arg == "--hls-use-mpegts"));
+        assert!(args.windows(2).any(|pair| pair[0] == "--downloader" && pair[1] == "ffmpeg"));
         assert!(args.windows(2).any(|pair| {
             pair[0] == "--concurrent-fragments" && pair[1] == "4"
         }));
         assert!(!args.iter().any(|arg| arg == "--merge-output-format"));
         assert!(args.iter().any(|arg| arg == "%(title)s.%(ext)s"));
+    }
+
+    #[test]
+    fn hls_manifest_detection_handles_extensionless_proxy_routes_and_ignores_query_text() {
+        assert!(is_hls_manifest_url("https://cdn.example.org/hls/master.m3u8?token=abc"));
+        assert!(is_hls_manifest_url("https://cdn.example.org/proxy/m3u8?d=opaque"));
+        assert!(!is_hls_manifest_url("https://cdn.example.org/movie.mp4?next=master.m3u8"));
+        assert!(!is_hls_manifest_url("https://cdn.example.org/movie.mp4"));
+    }
+
+    #[test]
+    fn external_hls_audio_uses_ffmpeg_downloader_before_mp3_extraction() {
+        let mut request = request(false, DownloadFormat::Audio);
+        request.url = "https://cdn.example.org/proxy/m3u8?d=redacted".to_owned();
+        request.media_url = true;
+        let args = build_args(
+            &request,
+            Path::new(r"C:\Downloads\Music\.temp\test"),
+        );
+        assert!(args.iter().any(|arg| arg == "-x"));
+        assert!(args.windows(2).any(|pair| pair[0] == "--downloader" && pair[1] == "ffmpeg"));
+        assert!(args.iter().any(|arg| arg == "--hls-use-mpegts"));
+    }
+
+    #[test]
+    fn direct_external_mp4_does_not_enable_hls_specific_downloader() {
+        let mut request = request(false, DownloadFormat::Video);
+        request.url = "https://cdn.example.org/movie.mp4?token=abc".to_owned();
+        request.media_url = true;
+        let args = build_args(
+            &request,
+            Path::new(r"C:\Downloads\Video\.temp\test"),
+        );
+        assert!(!args.iter().any(|arg| arg == "--downloader"));
+        assert!(!args.iter().any(|arg| arg == "--hls-use-mpegts"));
+    }
+
+    #[test]
+    fn external_media_never_keeps_playlist_mode() {
+        let mut request = request(true, DownloadFormat::Video);
+        request.media_url = true;
+        request.url = "https://cdn.example.org/hls/master.m3u8".to_owned();
+        // The worker normalizes this before argument construction; this test protects the
+        // distinction at the argument-builder level once normalized.
+        request.playlist = false;
+        let args = build_args(&request, Path::new(r"C:\Downloads\Video\.temp\test"));
+        assert!(args.iter().any(|arg| arg == "--no-playlist"));
+        assert!(!args.iter().any(|arg| arg == "--yes-playlist"));
     }
 
     #[test]
@@ -953,6 +1131,7 @@ mod tests {
             .any(|pair| pair[0] == "-o" && pair[1] == "100%% Real Title (2).%(ext)s"));
         // Everything else about external downloads is unchanged.
         assert!(args.iter().any(|arg| arg == "--hls-use-mpegts"));
+        assert!(args.windows(2).any(|pair| pair[0] == "--downloader" && pair[1] == "ffmpeg"));
         assert!(args.windows(2).any(|pair| pair[0] == "--concurrent-fragments" && pair[1] == "4"));
         assert!(args.windows(2).any(|pair| pair[0] == "--paths" && pair[1] == r"home:C:\Downloads\Video"));
     }

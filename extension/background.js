@@ -455,14 +455,23 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       const observedPlaylist = tab && Number.isInteger(tab.id)
         ? await getRecentPlaylist(tab.id, frameId)
         : null;
+      const observedMedia = tab && Number.isInteger(tab.id)
+        ? await getRecentDirectMedia(tab.id, frameId)
+        : null;
+      // Prefer a manifest when the player uses HLS/DASH. Otherwise use the selected video
+      // element / frame discovery, then the newest network-observed direct media request.
+      const discoveredCandidate = chooseMediaCandidate(discovery, info.srcUrl || "");
       const candidate = observedPlaylist
         ? { url: observedPlaylist.url, kind: /\.mpd(?:$|[?#])/i.test(observedPlaylist.url) || /\/mpd(?:\/|$|[?#])/i.test(observedPlaylist.url) ? "dash" : "hls", source: "webRequest", score: observedPlaylist.priority || 200 }
-        : chooseMediaCandidate(discovery, info.srcUrl || "");
-      // If the player hides its stream (or an embedded frame cannot be inspected), retain the
-      // best page URL fallback. Network-observed manifests take priority over page-level timing.
+        : (discoveredCandidate || (observedMedia
+          ? { url: observedMedia.url, kind: "media", source: "webRequest", score: 100 }
+          : null));
+      // A webpage URL is not a media URL. Never pass it to yt-dlp's generic extractor as if
+      // it were a direct stream; this was the source of misleading Unsupported URL failures.
       const fallbackPage = (observedPlaylist && observedPlaylist.referer) ||
-        (discovery && discovery.pageUrl) || info.frameUrl || info.pageUrl || "";
-      const targetUrl = candidate ? candidate.url : fallbackPage;
+        (observedMedia && observedMedia.referer) || (discovery && discovery.pageUrl) ||
+        info.frameUrl || info.pageUrl || (tab && tab.url) || "";
+      const targetUrl = candidate && candidate.url;
       if (!isHttpUrl(targetUrl)) {
         await flashBadge("!", "#d93025");
         return;
