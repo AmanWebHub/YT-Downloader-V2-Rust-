@@ -28,6 +28,8 @@ pub struct Request {
     /// True when the browser extension supplied a direct media/manifest URL.
     /// Such URLs may provide MPEG-TS or another non-MP4 format.
     pub media_url: bool,
+    /// Browser-detected stream type for extension-supplied media URLs.
+    pub media_kind: Option<String>,
     /// Page/video title supplied by the extension (og:title, page title or player title).
     /// Only used to name downloads of external media URLs, never YouTube downloads.
     pub title: Option<String>,

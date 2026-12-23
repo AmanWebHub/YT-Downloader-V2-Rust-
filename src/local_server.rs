@@ -81,6 +81,9 @@ pub struct Incoming {
     pub referer: Option<String>,
     pub origin: Option<String>,
     pub media_url: bool,
+    /// Browser-detected stream type. This is important for opaque proxy URLs whose path
+    /// does not contain an `.m3u8` or `.mpd` suffix.
+    pub media_kind: Option<String>,
     /// Optional video/page title from the extension (API v6 stays compatible: older
     /// extensions simply never send it). Only used to name external media downloads.
     pub title: Option<String>,
@@ -342,6 +345,7 @@ fn parse_download(body: &str) -> Result<Incoming, &'static str> {
                 referer: None,
                 origin: None,
                 media_url: false,
+                media_kind: None,
                 title: None,
             })
         } else {
@@ -391,6 +395,13 @@ fn parse_download(body: &str) -> Result<Incoming, &'static str> {
 
     // Optional and never an error: a malformed title is simply ignored so that an otherwise
     // valid download request still goes through.
+    let media_kind = text_field(&value, "media_kind")?
+        .map(|kind| match kind {
+            "hls" | "dash" | "media" | "video" | "audio" | "segment" => Ok(kind.to_owned()),
+            _ => Err("Invalid media type."),
+        })
+        .transpose()?;
+
     let title = match value.get("title") {
         Some(Value::String(text)) => {
             Some(crate::filename::clean_browser_title(text)).filter(|text| !text.is_empty())
@@ -406,6 +417,7 @@ fn parse_download(body: &str) -> Result<Incoming, &'static str> {
         referer,
         origin,
         media_url: is_media_url,
+        media_kind,
         title,
     })
 }
@@ -616,6 +628,14 @@ mod download_url_validation_tests {
         assert!(parse_download(r#"{"url":"https://cdn.example.org/movie.mp4","format":"video"}"#).is_err());
         assert!(parse_download(r#"{"url":"https://cdn.example.org/movie.m3u8","media_url":true,"referer":"javascript:alert(1)"}"#).is_err());
         assert!(parse_download(r#"{"url":"https://cdn.example.org/movie.m3u8","media_url":true,"origin":"https://anisrc.com/path"}"#).is_err());
+    }
+
+
+    #[test]
+    fn parses_browser_detected_opaque_hls_kind() {
+        let parsed = parse_download(r#"{"url":"https://cdn.example.org/proxy?data=opaque-token","media_url":true,"media_kind":"hls"}"#).unwrap();
+        assert_eq!(parsed.media_kind.as_deref(), Some("hls"));
+        assert!(parse_download(r#"{"url":"https://cdn.example.org/proxy?data=opaque-token","media_url":true,"media_kind":"unknown"}"#).is_err());
     }
 
     #[test]

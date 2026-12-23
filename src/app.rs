@@ -56,6 +56,7 @@ pub struct DownloadApp {
     pending_extension_referer: Option<String>,
     pending_extension_origin: Option<String>,
     pending_extension_media_url: Option<String>,
+    pending_extension_media_kind: Option<String>,
     pending_extension_title: Option<String>,
     pending_extension_auto_start: Option<Instant>,
     pub auto_start_from_browser: bool,
@@ -140,6 +141,7 @@ impl DownloadApp {
             pending_extension_referer: None,
             pending_extension_origin: None,
             pending_extension_media_url: None,
+            pending_extension_media_kind: None,
             pending_extension_title: None,
             pending_extension_auto_start: None,
             auto_start_from_browser: true,
@@ -321,6 +323,7 @@ impl DownloadApp {
             referer: self.pending_extension_referer.take(),
             origin: self.pending_extension_origin.take(),
             media_url: is_extension_media_url,
+            media_kind: self.pending_extension_media_kind.take(),
             // Only consulted for extension media URLs; always consumed so it cannot leak
             // into a later manual download.
             title: self.pending_extension_title.take(),
@@ -410,6 +413,7 @@ impl DownloadApp {
         // Links sent by the browser extension.
         while let Ok(incoming) = self.incoming.try_recv() {
             self.pending_extension_media_url = incoming.media_url.then(|| incoming.url.clone());
+            self.pending_extension_media_kind = incoming.media_kind;
             self.url = incoming.url;
             self.pending_extension_referer = incoming.referer;
             self.pending_extension_origin = incoming.origin;

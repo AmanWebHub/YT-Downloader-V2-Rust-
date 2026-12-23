@@ -48,7 +48,9 @@ pub(super) fn build_args_named(request: &Request, temp_dir: &Path, output_name: 
     }
     // Apply the exact yt-dlp workaround recommended for live/rolling HLS manifests. It must
     // also cover MP3 extraction: audio downloads use the same HLS source before FFmpeg converts it.
-    if request.media_url && is_hls_manifest_url(&request.url) {
+    if request.media_url
+        && (request.media_kind.as_deref() == Some("hls") || is_hls_manifest_url(&request.url))
+    {
         args.extend(["--downloader".to_owned(), "ffmpeg".to_owned()]);
         args.push("--hls-use-mpegts".to_owned());
     }

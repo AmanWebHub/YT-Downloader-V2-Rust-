@@ -40,6 +40,26 @@
         font:600 12px/1.2 Arial,sans-serif; cursor:pointer; white-space:nowrap; }
       .ytdl-opt:hover { background:#d9272e; }
       .ytdl-opt:disabled { opacity:.6; cursor:wait; }
+      .ytdl-picker-backdrop { position:fixed; inset:0; z-index:2147483647; pointer-events:auto; display:flex;
+        align-items:center; justify-content:center; padding:18px; background:rgba(0,0,0,.58); font-family:Arial,sans-serif; }
+      .ytdl-picker { width:min(520px, calc(100vw - 36px)); max-height:min(680px, calc(100vh - 36px)); overflow:auto;
+        color:#f5f5f5; background:#202124; border:1px solid #555; border-radius:12px; box-shadow:0 16px 55px #0009; padding:18px; }
+      .ytdl-picker-head { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:7px; }
+      .ytdl-picker-title { font-size:17px; font-weight:700; }
+      .ytdl-picker-sub { color:#b8b8b8; font-size:12px; margin-bottom:14px; }
+      .ytdl-picker-close { border:0; background:transparent; color:#ddd; font-size:22px; cursor:pointer; padding:2px 7px; }
+      .ytdl-candidates { display:flex; flex-direction:column; gap:7px; }
+      .ytdl-candidate { display:flex; width:100%; flex-direction:column; gap:4px; text-align:left; color:#eee; background:#2b2c30;
+        border:1px solid #48494d; border-radius:8px; padding:11px; cursor:pointer; }
+      .ytdl-candidate.selected { border:2px solid #e3343c; padding:10px; background:#382629; }
+      .ytdl-candidate-name { font-size:13px; font-weight:700; }
+      .ytdl-candidate-meta { font-size:11px; color:#bdbdbd; overflow-wrap:anywhere; }
+      .ytdl-picker-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:15px; }
+      .ytdl-picker-actions button { border:0; border-radius:7px; padding:9px 13px; font-size:12px; font-weight:700; cursor:pointer; }
+      .ytdl-picker-cancel { color:#eee; background:#45464a; }
+      .ytdl-picker-download { color:white; background:#d9272e; }
+      .ytdl-picker-download:disabled { opacity:.5; cursor:wait; }
+      .ytdl-picker-empty { color:#ddd; font-size:13px; padding:14px 4px; }
       .ytdl-toast { position:fixed; right:16px; bottom:16px; padding:9px 12px; border-radius:7px;
         background:#202124; color:white; font:13px Arial,sans-serif; box-shadow:0 2px 10px #0006; display:none; }
     `;
@@ -182,24 +202,41 @@
     };
   }
 
-  async function download(video, group, option) {
+  function formatBytes(value) {
+    const bytes = Number(value) || 0;
+    if (bytes <= 0) return "Size unknown";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    const index = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+    return `${(bytes / Math.pow(1024, index)).toFixed(index ? 1 : 0)} ${units[index]}`;
+  }
+
+  function candidateDescription(candidate) {
+    const kind = candidate.kind === "hls" ? "HLS stream" : candidate.kind === "dash" ? "DASH stream" :
+      candidate.kind === "audio" || String(candidate.mime || "").startsWith("audio/") ? "Audio" : "Video / media";
+    const details = [kind, candidate.mime || "MIME unknown", formatBytes(candidate.length)];
+    try { details.push(new URL(candidate.url).hostname); } catch {}
+    return details.join(" · ");
+  }
+
+  async function submitDownload(video, group, format, selected) {
     const main = group.querySelector(".ytdl-main");
-    if (main.disabled) return;
-    main.disabled = true;
-    main.textContent = "Sending…";
     const titles = collectTitles(video);
     const payload = {
       type: "YTDL_DOWNLOAD_VIDEO",
       currentSrc: video.currentSrc || video.src || "",
       sources: Array.from(video.querySelectorAll("source")).map((s) => s.src).filter(Boolean),
       pageUrl: location.href,
-      format: option.dataset.format === "audio" ? "audio" : "video",
+      format,
+      selectedUrl: selected && selected.url,
+      selectedKind: selected && selected.kind,
       videoTitle: titles.ogTitle || titles.docTitle || titles.playerTitle,
       ...titles,
     };
+    main.disabled = true;
+    main.textContent = "Sending…";
     try {
       const result = await chrome.runtime.sendMessage(payload);
-      if (!result || !result.ok) throw new Error((result && result.error) || "Could not find a downloadable video source.");
+      if (!result || !result.ok) throw new Error((result && result.error) || "Could not start the download.");
       showToast("Sent to YTDownloader");
       main.textContent = "Sent ✓";
       setTimeout(() => { main.textContent = MAIN_LABEL; }, 1800);
@@ -209,6 +246,119 @@
       setTimeout(() => { main.textContent = MAIN_LABEL; }, 2500);
     } finally {
       main.disabled = false;
+    }
+  }
+
+  function showMediaPicker(video, group, format, result) {
+    const previous = shadow.querySelector(".ytdl-picker-backdrop");
+    if (previous) previous.remove();
+    const backdrop = document.createElement("div");
+    backdrop.className = "ytdl-picker-backdrop";
+    const panel = document.createElement("section");
+    panel.className = "ytdl-picker";
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
+    const head = document.createElement("div");
+    head.className = "ytdl-picker-head";
+    const heading = document.createElement("div");
+    heading.className = "ytdl-picker-title";
+    heading.textContent = "Choose a media source";
+    const close = document.createElement("button");
+    close.className = "ytdl-picker-close";
+    close.type = "button";
+    close.textContent = "×";
+    close.title = "Close";
+    close.addEventListener("click", () => backdrop.remove());
+    head.append(heading, close);
+    const subtitle = document.createElement("div");
+    subtitle.className = "ytdl-picker-sub";
+    subtitle.textContent = `${result.candidates.length} source${result.candidates.length === 1 ? "" : "s"} detected · ${format === "audio" ? "Audio extraction" : "Video download"}`;
+    const list = document.createElement("div");
+    list.className = "ytdl-candidates";
+    const candidates = result.candidates;
+    let selectedIndex = candidates.length ? 0 : -1;
+    const rows = [];
+    const updateSelection = () => rows.forEach((row, index) => {
+      row.classList.toggle("selected", index === selectedIndex);
+      row.setAttribute("aria-pressed", index === selectedIndex ? "true" : "false");
+    });
+    candidates.forEach((candidate, index) => {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "ytdl-candidate";
+      const name = document.createElement("span");
+      name.className = "ytdl-candidate-name";
+      name.textContent = `${index === 0 ? "Recommended · " : ""}${candidate.kind === "hls" ? "HLS" : candidate.kind === "dash" ? "MPEG-DASH" : "Media file"}`;
+      const meta = document.createElement("span");
+      meta.className = "ytdl-candidate-meta";
+      meta.textContent = candidateDescription(candidate);
+      row.append(name, meta);
+      row.addEventListener("click", () => { selectedIndex = index; updateSelection(); });
+      rows.push(row);
+      list.append(row);
+    });
+    if (!candidates.length) {
+      const empty = document.createElement("div");
+      empty.className = "ytdl-picker-empty";
+      empty.textContent = "No downloadable media response was detected yet. Start or resume playback, wait a moment, then try again.";
+      list.append(empty);
+    }
+    updateSelection();
+    const actions = document.createElement("div");
+    actions.className = "ytdl-picker-actions";
+    const cancel = document.createElement("button");
+    cancel.className = "ytdl-picker-cancel";
+    cancel.type = "button";
+    cancel.textContent = "Cancel";
+    cancel.addEventListener("click", () => backdrop.remove());
+    const downloadButton = document.createElement("button");
+    downloadButton.className = "ytdl-picker-download";
+    downloadButton.type = "button";
+    downloadButton.textContent = format === "audio" ? "Download audio" : "Download video";
+    downloadButton.disabled = selectedIndex < 0;
+    downloadButton.addEventListener("click", () => {
+      const selected = candidates[selectedIndex];
+      if (!selected) return;
+      backdrop.remove();
+      void submitDownload(video, group, format, selected);
+    });
+    actions.append(cancel, downloadButton);
+    panel.append(head, subtitle, list, actions);
+    backdrop.append(panel);
+    backdrop.addEventListener("click", (event) => { if (event.target === backdrop) backdrop.remove(); });
+    shadow.append(backdrop);
+    close.focus();
+  }
+
+  async function download(video, group, option) {
+    const format = option.dataset.format === "audio" ? "audio" : "video";
+    const titles = collectTitles(video);
+    const request = {
+      type: "YTDL_GET_MEDIA_CANDIDATES",
+      currentSrc: video.currentSrc || video.src || "",
+      sources: Array.from(video.querySelectorAll("source")).map((s) => s.src).filter(Boolean),
+      pageUrl: location.href,
+      format,
+      videoTitle: titles.ogTitle || titles.docTitle || titles.playerTitle,
+      ...titles,
+    };
+    const main = group.querySelector(".ytdl-main");
+    main.disabled = true;
+    main.textContent = "Scanning…";
+    try {
+      const result = await chrome.runtime.sendMessage(request);
+      if (!result || !result.ok) throw new Error((result && result.error) || "Could not detect media sources.");
+      // Dedicated yt-dlp extractors retain their existing one-click workflow and playlist support.
+      if (result.supported) {
+        await submitDownload(video, group, format, null);
+        return;
+      }
+      showMediaPicker(video, group, format, result);
+    } catch (error) {
+      showToast(error && error.message ? error.message : "Could not scan this page.", true);
+    } finally {
+      main.disabled = false;
+      main.textContent = MAIN_LABEL;
     }
   }
 

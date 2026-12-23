@@ -70,3 +70,15 @@ See [FLOATING_DOWNLOAD_MKV_TESTING.md](FLOATING_DOWNLOAD_MKV_TESTING.md) for ins
 - Unknown websites use the in-player Download button or the video context menu for universal media discovery; the popup remains the page-link workflow for configured yt-dlp-supported sites.
 - Detected HLS manifest URLs use FFmpeg as yt-dlp's external downloader for both video and MP3 extraction. Direct media files do not receive HLS-only options.
 - When no media source is found, the extension no longer sends the webpage URL as a fake direct-media URL.
+
+
+## V2.1.0 — Universal Media Picker
+
+For websites without a dedicated yt-dlp extractor, the floating player Download control now opens a source-selection panel. The extension combines page-visible media candidates with browser-observed request/response metadata, including MIME types for extensionless video/audio endpoints. Choose a detected source before sending it to the desktop application. HLS/DASH manifest variants continue to be handled by yt-dlp/FFmpeg. Supported yt-dlp sites keep their existing page-link workflow.
+
+See `CHANGELOG_v2.1.0.md` and `TESTING_v2.1.0.md` for details and test steps.
+
+
+## V2.1.1 — Universal Media Picker consistency
+
+V2.1.1 aligns popup and right-click source selection, forwards the detected media type to the Rust downloader, and recognizes opaque HLS proxy endpoints from browser response metadata. See `CHANGELOG_v2.1.1.md` and `TESTING_v2.1.1.md`.

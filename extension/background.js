@@ -8,6 +8,7 @@ const recentMediaByTab = new Map();
 const PLAYLIST_TTL_MS = 2 * 60 * 1000;
 const MAX_PLAYLISTS_PER_TAB = 30;
 const MEDIA_TTL_MS = 2 * 60 * 1000;
+const MAX_MEDIA_CANDIDATES_PER_TAB = 40;
 
 // Subtitle playlists are valid HLS manifests too, but they are not downloadable video.
 // Keep them out of both network capture and page-level Resource Timing discovery.
@@ -109,6 +110,47 @@ if (chrome.webRequest && chrome.webRequest.onBeforeRequest) {
       }
     }
   }, { urls: ["<all_urls>"] });
+
+  // Capture response metadata as well as URL patterns. This finds extensionless media
+  // endpoints when the server declares a video/audio MIME type. No cookies or auth headers
+  // are stored; only descriptive response metadata is retained for the selection UI.
+  if (chrome.webRequest.onHeadersReceived) {
+    chrome.webRequest.onHeadersReceived.addListener((details) => {
+      if (!Number.isInteger(details.tabId) || details.tabId < 0 || !isHttpUrl(details.url)) return;
+      const headers = details.responseHeaders || [];
+      const getHeader = (name) => {
+        const item = headers.find((h) => String(h.name || "").toLowerCase() === name);
+        return item && typeof item.value === "string" ? item.value : "";
+      };
+      const mime = getHeader("content-type").split(";")[0].trim().toLowerCase();
+      const lengthText = getHeader("content-length");
+      const length = /^\d+$/.test(lengthText) ? Number(lengthText) : 0;
+      const disposition = getHeader("content-disposition").slice(0, 300);
+      const playlist = /(?:mpegurl|vnd\.apple\.mpegurl)/i.test(mime) || /dash\+xml/i.test(mime);
+      const media = /^(?:video|audio)\//i.test(mime) || isDirectVideoUrl(details.url);
+      if (!playlist && !media) return;
+      if (isSubtitlePlaylistUrl(details.url)) return;
+      const item = {
+        url: details.url,
+        kind: playlist ? (/dash\+xml/i.test(mime) ? "dash" : "hls") : "media",
+        mime,
+        length,
+        disposition,
+        statusCode: details.statusCode || 0,
+        frameId: details.frameId,
+        referer: /^https:\/\//i.test(details.documentUrl || details.initiator || "") ? (details.documentUrl || details.initiator) : "",
+        seenAt: Date.now(),
+        source: "response headers",
+      };
+      const previous = (recentMediaByTab.get(details.tabId) || [])
+        .filter((entry) => Date.now() - entry.seenAt < MEDIA_TTL_MS && entry.url !== item.url);
+      const bounded = [item, ...previous].slice(0, MAX_MEDIA_CANDIDATES_PER_TAB);
+      recentMediaByTab.set(details.tabId, bounded);
+      if (chrome.storage && chrome.storage.session) {
+        chrome.storage.session.set({ [`media_tab_${details.tabId}`]: bounded }).catch(() => {});
+      }
+    }, { urls: ["<all_urls>"] }, ["responseHeaders"]);
+  }
 }
 
 chrome.tabs && chrome.tabs.onRemoved && chrome.tabs.onRemoved.addListener((tabId) => {
@@ -354,8 +396,48 @@ async function getRecentDirectMedia(tabId, frameId) {
   return pool[0] || null;
 }
 
+async function getMediaCandidates(tabId, frameId, discovery, preferredUrls = []) {
+  const now = Date.now();
+  const observed = await getRecentDirectMedia(tabId, frameId);
+  let stored = recentMediaByTab.get(tabId) || [];
+  if (!stored.length && chrome.storage && chrome.storage.session) {
+    try {
+      const result = await chrome.storage.session.get(`media_tab_${tabId}`);
+      stored = result[`media_tab_${tabId}`] || [];
+    } catch {}
+  }
+  const frameItems = stored.filter((item) => item && item.frameId === frameId && now - item.seenAt < MEDIA_TTL_MS);
+  const pool = frameItems.length ? frameItems : stored.filter((item) => item && now - item.seenAt < MEDIA_TTL_MS);
+  const combined = [];
+  const seen = new Set();
+  const add = (item) => {
+    if (!item || !isHttpUrl(item.url) || seen.has(item.url) || isSubtitlePlaylistUrl(item.url)) return;
+    seen.add(item.url);
+    combined.push({
+      url: item.url,
+      kind: item.kind || "media",
+      mime: item.mime || "",
+      length: Number(item.length) || 0,
+      source: item.source || "browser discovery",
+      score: Number(item.score) || 0,
+      seenAt: Number(item.seenAt) || now,
+      referer: item.referer || "",
+      preferred: preferredUrls.includes(item.url),
+    });
+  };
+  for (const item of (discovery && discovery.candidates) || []) add(item);
+  for (const item of pool) add(item);
+  const playlist = await getRecentPlaylist(tabId, frameId);
+  if (playlist) add({ ...playlist, kind: /\.mpd(?:$|[?#])|\/mpd(?:\/|$|[?#])/i.test(playlist.url) ? "dash" : "hls", source: "network manifest" });
+  if (observed) add(observed);
+  return combined.sort((a, b) => {
+    const rank = (item) => (item.kind === "hls" || item.kind === "dash" ? 30 : item.kind === "media" ? 20 : 0);
+    return rank(b) - rank(a) || b.score - a.score || b.seenAt - a.seenAt;
+  }).slice(0, 20);
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
-  if (!message || message.type !== "YTDL_DOWNLOAD_VIDEO") return false;
+  if (!message || !["YTDL_DOWNLOAD_VIDEO", "YTDL_GET_MEDIA_CANDIDATES"].includes(message.type)) return false;
   (async () => {
     try {
       const tabId = sender && sender.tab && sender.tab.id;
@@ -369,12 +451,32 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // content script sends no format and gets video as before.
       const format = message.format === "audio" ? "audio" : "video";
 
+      // Supported extractor sites keep their existing page-URL workflow. Unknown sites
+      // return a complete candidate list for the IDM-style picker before any download starts.
+      const pageCandidates = [message.pageUrl, sender && sender.url, sender && sender.tab && sender.tab.url];
+      const supportedPage = pageCandidates.find(isSupportedUrl);
+      if (message.type === "YTDL_GET_MEDIA_CANDIDATES") {
+        if (supportedPage) {
+          sendResponse({ ok: true, supported: true, candidates: [] });
+          return;
+        }
+        const discovery = await discoverMediaInFrame(tabId, frameId);
+        const preferredUrls = [message.currentSrc, ...(Array.isArray(message.sources) ? message.sources : [])]
+          .filter(isHttpUrl);
+        const candidates = await getMediaCandidates(tabId, frameId, discovery, preferredUrls);
+        sendResponse({ ok: true, supported: false, candidates, title: pickTitle({
+          ogTitle: (discovery && discovery.ogTitle) || message.ogTitle,
+          tabTitle: sender && sender.tab && sender.tab.title,
+          docTitle: (discovery && discovery.docTitle) || message.docTitle || message.videoTitle,
+          playerTitle: (discovery && discovery.playerTitle) || message.playerTitle,
+        }) });
+        return;
+      }
+
       // Known yt-dlp-supported sites should use their page URL, not the universal player
       // scanner. Their extractors understand the page/player and resolve the correct stream
       // (including site-specific audio/video variants, titles and authentication).
       // The universal media scanner is reserved for sites without a dedicated workflow.
-      const pageCandidates = [message.pageUrl, sender && sender.url, sender && sender.tab && sender.tab.url];
-      const supportedPage = pageCandidates.find(isSupportedUrl);
       if (supportedPage) {
         if (isYouTubePageUrl(supportedPage) && !youtubePlaylistInfo(supportedPage).hasVideo) {
           throw new Error("Open a YouTube video first, then try again.");
@@ -391,10 +493,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const observedMedia = await getRecentDirectMedia(tabId, frameId);
       const sources = [message.currentSrc, ...(Array.isArray(message.sources) ? message.sources : [])]
         .filter((value) => isHttpUrl(value));
-      let candidate = null;
-      for (const source of sources) {
-        candidate = chooseMediaCandidate(discovery, source);
-        if (candidate) break;
+      let candidate = isHttpUrl(message.selectedUrl)
+        ? { url: message.selectedUrl, kind: message.selectedKind || "media", source: "user selection", score: 999 }
+        : null;
+      if (!candidate) {
+        for (const source of sources) {
+          candidate = chooseMediaCandidate(discovery, source);
+          if (candidate) break;
+        }
       }
       // For players hiding their source, prefer a recent direct media request in the same
       // frame (including MKV), then fall back to the observed HLS/DASH manifest.
@@ -419,7 +525,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       });
       // Sites with a dedicated yt-dlp extractor (YouTube, Vimeo, ...) already get correct names.
       const sendTitle = title && !isSupportedUrl(targetUrl);
-      await sendToApp(targetUrl, { format, media_url: true, referer, origin, ...(sendTitle ? { title } : {}) });
+      await sendToApp(targetUrl, { format, media_url: true, media_kind: candidate.kind || "media", referer, origin, ...(sendTitle ? { title } : {}) });
       await flashBadge("OK", "#1e8e3e");
       sendResponse({ ok: true });
     } catch (error) {
@@ -492,7 +598,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         playerTitle: discovery && discovery.playerTitle,
       });
       const sendTitle = title && !isSupportedUrl(targetUrl);
-      await sendToApp(targetUrl, { format, media_url: true, referer, origin, ...(sendTitle ? { title } : {}) });
+      await sendToApp(targetUrl, { format, media_url: true, media_kind: candidate.kind || "media", referer, origin, ...(sendTitle ? { title } : {}) });
       await flashBadge("OK", "#1e8e3e");
       return;
     }

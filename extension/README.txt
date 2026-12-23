@@ -55,3 +55,8 @@ Version 1.7.0 – video manifest selection fix
 - Prioritizes AniSrc-style /proxy/m3u8?d=... video manifests over generic HLS playlists.
 - Prefers likely master/index/playlist manifests, then uses request recency as a tie-breaker.
 - Keeps the desktop bridge API at v6; no Rust rebuild is required.
+
+
+V2.1.0: On unknown websites, the floating player Download button opens a media source picker. It uses page media discovery plus response MIME metadata to identify extensionless video/audio endpoints. Select the source before sending it to the desktop app. Supported yt-dlp sites retain their previous page-URL workflow.
+
+V2.1.1: Popup and right-click source selection are aligned; detected HLS/DASH/media kind is forwarded to the desktop app.

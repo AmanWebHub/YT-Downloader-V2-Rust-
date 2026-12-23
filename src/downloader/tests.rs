@@ -26,8 +26,21 @@ fn request(playlist: bool, format: DownloadFormat) -> Request {
         referer: Some("https://anisrc.com/anilist/21/1180/sub?autoplay=1".to_owned()),
         origin: Some("https://anisrc.com".to_owned()),
         media_url: false,
+        media_kind: None,
         title: None,
     }
+}
+
+
+#[test]
+fn opaque_browser_detected_hls_urls_use_ffmpeg_downloader() {
+    let mut req = request(false, DownloadFormat::Video);
+    req.url = "https://cdn.example.org/proxy?data=opaque-token".to_owned();
+    req.media_url = true;
+    req.media_kind = Some("hls".to_owned());
+    let args = build_args(&req, Path::new(r"C:\Downloads\Video\.temp\test"));
+    assert!(args.windows(2).any(|pair| pair[0] == "--downloader" && pair[1] == "ffmpeg"));
+    assert!(args.iter().any(|arg| arg == "--hls-use-mpegts"));
 }
 
 #[test]
