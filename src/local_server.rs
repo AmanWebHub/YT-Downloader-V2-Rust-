@@ -80,6 +80,7 @@ pub struct Incoming {
     pub folder: Option<String>,
     pub referer: Option<String>,
     pub origin: Option<String>,
+    pub user_agent: Option<String>,
     pub media_url: bool,
     /// Browser-detected stream type. This is important for opaque proxy URLs whose path
     /// does not contain an `.m3u8` or `.mpd` suffix.
@@ -344,6 +345,7 @@ fn parse_download(body: &str) -> Result<Incoming, &'static str> {
                 folder: None,
                 referer: None,
                 origin: None,
+                user_agent: None,
                 media_url: false,
                 media_kind: None,
                 title: None,
@@ -392,6 +394,11 @@ fn parse_download(body: &str) -> Result<Incoming, &'static str> {
             if is_valid_https_origin(value) { Ok(value.to_owned()) }
             else { Err("Invalid Origin URL.") }
         }).transpose()?;
+    // Forward only the browser User-Agent. Cookies, Authorization and other credentials are
+    // deliberately never accepted by this bridge. A bounded printable value prevents abuse.
+    let user_agent = text_field(&value, "user_agent")?
+        .filter(|value| !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control))
+        .map(str::to_owned);
 
     // Optional and never an error: a malformed title is simply ignored so that an otherwise
     // valid download request still goes through.
@@ -416,6 +423,7 @@ fn parse_download(body: &str) -> Result<Incoming, &'static str> {
         folder,
         referer,
         origin,
+        user_agent,
         media_url: is_media_url,
         media_kind,
         title,
@@ -636,6 +644,17 @@ mod download_url_validation_tests {
         let parsed = parse_download(r#"{"url":"https://cdn.example.org/proxy?data=opaque-token","media_url":true,"media_kind":"hls"}"#).unwrap();
         assert_eq!(parsed.media_kind.as_deref(), Some("hls"));
         assert!(parse_download(r#"{"url":"https://cdn.example.org/proxy?data=opaque-token","media_url":true,"media_kind":"unknown"}"#).is_err());
+    }
+
+    #[test]
+    fn forwards_only_a_bounded_browser_user_agent() {
+        let parsed = parse_download(r#"{"url":"https://cdn.example.org/proxy?data=token","media_url":true,"user_agent":"Mozilla/5.0 Chrome/159.0"}"#).unwrap();
+        assert_eq!(parsed.user_agent.as_deref(), Some("Mozilla/5.0 Chrome/159.0"));
+        let too_long = "A".repeat(513);
+        let body = format!(r#"{{"url":"https://cdn.example.org/movie.mp4","media_url":true,"user_agent":"{too_long}"}}"#);
+        assert!(parse_download(&body).unwrap().user_agent.is_none());
+        let with_newline = parse_download(r#"{"url":"https://cdn.example.org/movie.mp4","media_url":true,"user_agent":"bad\nheader"}"#).unwrap();
+        assert!(with_newline.user_agent.is_none());
     }
 
     #[test]

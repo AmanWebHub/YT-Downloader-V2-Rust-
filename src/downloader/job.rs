@@ -14,8 +14,11 @@ use super::temp::cleanup_if_empty;
 use super::temp::remove_empty_temp_parent;
 use super::process::run;
 use super::process::fail;
+use super::route::{self, Inspection};
 use super::Request;
 use super::Message;
+use super::sniff::MediaKind;
+use super::http::NetOptions;
 
 /// Starts the download on a background thread. Results arrive through `sender`.
 pub fn spawn(request: Request, sender: Sender<Message>, ctx: egui::Context) {
@@ -93,6 +96,34 @@ pub fn spawn(request: Request, sender: Sender<Message>, ctx: egui::Context) {
         } else {
             None
         };
+        // Extension media URLs are identified by their real content (one bounded range request),
+        // not by their file extension. Direct media files use the built-in HTTP engine; manifests
+        // stay with yt-dlp first and fall back to the built-in stream engine only if yt-dlp fails.
+        let mut native_outcome: Option<Message> = None;
+        let mut manifest_hint: Option<(MediaKind, NetOptions)> = None;
+        if request.media_url && route::native_engines_enabled() {
+            if let Some(stem) = output_name.as_deref() {
+                report(Message::Progress {
+                    text: "Inspecting the media link…".to_owned(),
+                    fraction: None,
+                });
+                let opts = route::net_options(&request);
+                match route::inspect(&request, &opts) {
+                    Inspection::Direct { probe, kind } => {
+                        native_outcome = Some(route::run_direct(&request, &opts, &probe, kind, stem, &report));
+                    }
+                    Inspection::Manifest { kind } => manifest_hint = Some((kind, opts)),
+                    Inspection::Defer { note } => {
+                        if let Some(text) = note {
+                            report(Message::Progress { text, fraction: None });
+                        }
+                    }
+                }
+            }
+        }
+        let outcome = if let Some(done) = native_outcome {
+            done
+        } else {
         let args = build_args_named(&request, &temp_dir, output_name.as_deref());
         let first_outcome = run(&args, &report);
         // Some sites expose HLS through opaque URLs that do not contain `.m3u8` or `/m3u8`,
@@ -129,6 +160,28 @@ pub fn spawn(request: Request, sender: Sender<Message>, ctx: egui::Context) {
             run(&native_hls_args(&args), &report)
         } else {
             outcome
+        };
+        // yt-dlp could not handle this manifest: try the built-in stream engine, and say so.
+        // DRM-protected streams are never retried with another engine.
+        match (outcome, manifest_hint) {
+            (Message::Done { ok: false, text, .. }, Some((kind, opts))) if !route::mentions_drm(&text) => {
+                report(Message::Progress {
+                    text: "yt-dlp could not download this stream. Trying YTDownloader's built-in stream engine…"
+                        .to_owned(),
+                    fraction: None,
+                });
+                let stem = output_name.clone().unwrap_or_default();
+                match route::run_manifest(&request, &opts, kind, &stem, &report) {
+                    Ok(done) => done,
+                    Err(error) => Message::Done {
+                        ok: false,
+                        text: format!("yt-dlp: {} | Built-in stream engine: {error}", route::short_reason(&text)),
+                        output_folder: None,
+                    },
+                }
+            }
+            (other, _) => other,
+        }
         };
         let outcome = match outcome {
             Message::Done { ok, text, .. } => {

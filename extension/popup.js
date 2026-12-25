@@ -177,8 +177,8 @@ function setPlaylistMode(mode) {
 }
 
 function updateSendButton() {
-  sendButton.textContent = playlistMode === "playlist" ? "Download entire playlist" : "Download this video";
-  sendButton.disabled = !(isUsable && onSupportedSite && !!folder);
+  sendButton.textContent = playlistMode === "playlist" ? "Download entire playlist" : (choice.format === "audio" ? "Download MP3 audio" : "Download video");
+  sendButton.disabled = !(isUsable && /^https?:\/\//i.test(link) && !!folder);
 }
 
 function refreshPage(title) {
@@ -274,15 +274,73 @@ async function init() {
 
   refreshPage(tab && tab.title);
   sendButton.onclick = async () => {
-    const options = { format: choice.format };
-    if (choice.format === "video") options.quality = qualitySelect.value;
-    if (folder) options.folder = folder;
-
     sendButton.disabled = true;
+    sendButton.textContent = "Detecting video…";
     try {
-      const downloadUrl = prepareYouTubeDownloadUrl(link, playlistMode);
-      await sendToApp(downloadUrl, options);
-      // Remember folders that are not already one of the standard choices.
+      const options = { format: choice.format };
+      if (choice.format === "video") options.quality = qualitySelect.value;
+      if (folder) options.folder = folder;
+
+      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!activeTab || !Number.isInteger(activeTab.id)) throw new Error("Could not identify the active tab.");
+      const pageUrl = activeTab.url || link;
+      const title = activeTab.title || "";
+      let player = { currentSrc: "", sources: [], title: "" };
+      try {
+        const injected = await chrome.scripting.executeScript({
+          target: { tabId: activeTab.id, frameIds: [0] },
+          func: () => {
+            const videos = [...document.querySelectorAll("video")];
+            const video = videos.find((v) => !v.paused && v.readyState >= 2) ||
+              videos.find((v) => v.currentSrc || v.src) || videos[0];
+            return video ? {
+              currentSrc: video.currentSrc || video.src || "",
+              sources: [...video.querySelectorAll("source")].map((s) => s.src).filter(Boolean),
+              title: document.querySelector('meta[property="og:title"]')?.content || document.title || ""
+            } : { currentSrc: "", sources: [], title: document.title || "" };
+          }
+        });
+        if (injected && injected[0] && injected[0].result) player = injected[0].result;
+      } catch { /* Some restricted pages do not permit script injection. Network capture remains available. */ }
+
+      sendButton.textContent = "Finding stream…";
+      const discovered = await chrome.runtime.sendMessage({
+        type: "YTDL_GET_MEDIA_CANDIDATES",
+        tabId: activeTab.id,
+        frameId: 0,
+        pageUrl,
+        currentSrc: player.currentSrc,
+        sources: player.sources,
+        docTitle: player.title || title
+      });
+      if (!discovered || !discovered.ok) throw new Error((discovered && discovered.error) || "Could not detect a video on this page.");
+
+      if (discovered.supported) {
+        const downloadUrl = prepareYouTubeDownloadUrl(pageUrl, playlistMode);
+        await sendToApp(downloadUrl, options);
+      } else {
+        const candidates = Array.isArray(discovered.candidates) ? discovered.candidates : [];
+        const selected = candidates.find((item) => item && item.url && !/\.(?:ts|m4s|cmfv|cmfa)(?:$|[?#])/i.test(item.url) && !/\/proxy\/segment\//i.test(item.url));
+        if (!selected) throw new Error("No video stream was detected. Start playback, wait a few seconds, then click the extension again.");
+        const result = await chrome.runtime.sendMessage({
+          type: "YTDL_DOWNLOAD_VIDEO",
+          tabId: activeTab.id,
+          frameId: 0,
+          pageUrl,
+          selectedUrl: selected.url,
+          selectedKind: selected.kind || "media",
+          referer: selected.referer || pageUrl,
+          origin: selected.origin || "",
+          userAgent: selected.userAgent || "",
+          format: choice.format,
+          quality: choice.format === "video" ? qualitySelect.value : undefined,
+          folder: folder || undefined,
+          videoTitle: discovered.title || player.title || title,
+          docTitle: discovered.title || player.title || title
+        });
+        if (!result || !result.ok) throw new Error((result && result.error) || "YTDownloader could not start this stream.");
+      }
+
       const standard = [defaultPath("video"), defaultPath("audio")];
       if (folder && !standard.some((p) => samePath(p, folder))) await rememberFolder(folder);
       say("Sent to YTDownloader ✓", "success");
@@ -290,6 +348,7 @@ async function init() {
     } catch (error) {
       say(error.message, "error");
       sendButton.disabled = false;
+      updateSendButton();
     }
   };
 }

@@ -60,6 +60,9 @@ pub(super) fn build_args_named(request: &Request, temp_dir: &Path, output_name: 
     if let Some(origin) = request.origin.as_deref().filter(|value| !value.is_empty()) {
         args.extend(["--add-headers".to_owned(), format!("Origin: {origin}")]);
     }
+    if let Some(user_agent) = request.user_agent.as_deref().filter(|value| !value.is_empty()) {
+        args.extend(["--user-agent".to_owned(), user_agent.to_owned()]);
+    }
     if request.cookies == CookieBrowser::File {
         let path = request.cookies_file.trim().trim_matches('"');
         if !path.is_empty() {

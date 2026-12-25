@@ -64,6 +64,9 @@ pub(super) fn run_probe(request: &Request, extra_args: &[&str]) -> Option<String
     if let Some(origin) = request.origin.as_deref().filter(|value| !value.is_empty()) {
         command.args(["--add-headers", &format!("Origin: {origin}")]);
     }
+    if let Some(user_agent) = request.user_agent.as_deref().filter(|value| !value.is_empty()) {
+        command.args(["--user-agent", user_agent]);
+    }
     if request.cookies == CookieBrowser::File {
         let path = request.cookies_file.trim().trim_matches('"');
         if !path.is_empty() {

@@ -10,6 +10,40 @@ const MAX_PLAYLISTS_PER_TAB = 30;
 const MEDIA_TTL_MS = 2 * 60 * 1000;
 const MAX_MEDIA_CANDIDATES_PER_TAB = 40;
 
+// Keep only non-secret request context needed to reproduce the media request. Never capture
+// Cookie, Authorization, Proxy-Authorization or arbitrary custom headers.
+function safeRequestContext(details) {
+  const headers = details && Array.isArray(details.requestHeaders) ? details.requestHeaders : [];
+  const read = (name) => {
+    const item = headers.find((header) => String(header.name || "").toLowerCase() === name);
+    return item && typeof item.value === "string" ? item.value.slice(0, 512) : "";
+  };
+  const referer = read("referer");
+  const origin = read("origin");
+  const userAgent = read("user-agent");
+  return {
+    referer: /^https:\/\//i.test(referer) ? referer : "",
+    origin: /^https:\/\//i.test(origin) ? origin : "",
+    userAgent: userAgent && !/[\r\n]/.test(userAgent) ? userAgent : "",
+  };
+}
+
+function rememberRequestContext(details) {
+  if (!details || !Number.isInteger(details.tabId) || details.tabId < 0 || !isHttpUrl(details.url)) return;
+  const context = safeRequestContext(details);
+  if (!context.referer && !context.origin && !context.userAgent) return;
+  const items = recentMediaByTab.get(details.tabId) || [];
+  const existing = items.find((item) => item.url === details.url && item.frameId === details.frameId);
+  if (existing) Object.assign(existing, Object.fromEntries(Object.entries(context).filter(([, value]) => !!value)));
+  else {
+    items.unshift({ url: details.url, kind: "media", ...context, frameId: details.frameId, seenAt: Date.now(), source: "request headers" });
+    recentMediaByTab.set(details.tabId, items.slice(0, MAX_MEDIA_CANDIDATES_PER_TAB));
+  }
+  if (chrome.storage && chrome.storage.session) {
+    chrome.storage.session.set({ [`media_tab_${details.tabId}`]: recentMediaByTab.get(details.tabId) }).catch(() => {});
+  }
+}
+
 // Subtitle playlists are valid HLS manifests too, but they are not downloadable video.
 // Keep them out of both network capture and page-level Resource Timing discovery.
 function isSubtitlePlaylistUrl(value) {
@@ -58,6 +92,20 @@ function isDirectVideoUrl(value) {
   } catch { return false; }
 }
 
+// Some players hide their HLS/DASH manifest behind extensionless XHR endpoints such as
+// /proxy?data=... or /getvid?evid=.... Capture a bounded shortlist of these requests too;
+// the desktop app inspects their response bytes before deciding whether they are media.
+function isLikelyMediaEndpoint(value) {
+  if (typeof value !== "string" || !/^https?:\/\//i.test(value)) return false;
+  try {
+    const url = new URL(value);
+    const text = `${url.pathname} ${url.search}`.toLowerCase();
+    return /(?:m3u8|mpd|manifest|playlist|video|stream|proxy|getvid|getvideo|evid=|media|segment)/i.test(text) &&
+      !isSubtitlePlaylistUrl(value) &&
+      !/\.(?:ts|m4s|cmfv|cmfa)(?:$|[?#])/i.test(url.href);
+  } catch { return false; }
+}
+
 if (chrome.webRequest && chrome.webRequest.onBeforeRequest) {
   chrome.webRequest.onBeforeRequest.addListener((details) => {
     if (!Number.isInteger(details.tabId) || details.tabId < 0) return;
@@ -98,18 +146,36 @@ if (chrome.webRequest && chrome.webRequest.onBeforeRequest) {
 
     // Capture direct file requests too, especially MKV URLs that may not appear in
     // the page's Resource Timing buffer because of cross-origin timing restrictions.
-    if (isDirectVideoUrl(details.url) || (details.type === "media" && isHttpUrl(details.url))) {
+    if (isDirectVideoUrl(details.url) || (details.type === "media" && isHttpUrl(details.url)) ||
+        (details.type === "xmlhttprequest" && isLikelyMediaEndpoint(details.url))) {
       const previous = (recentMediaByTab.get(details.tabId) || [])
         .filter((item) => now - item.seenAt < MEDIA_TTL_MS);
       const next = previous.filter((item) => item.url !== details.url);
-      next.unshift({ url: details.url, referer: /^https:\/\//i.test(referer) ? referer : "", frameId: details.frameId, seenAt: now });
-      const bounded = next.slice(0, MAX_PLAYLISTS_PER_TAB);
+      next.unshift({
+        url: details.url,
+        referer: /^https:\/\//i.test(referer) ? referer : "",
+        frameId: details.frameId,
+        seenAt: now,
+        source: details.type === "xmlhttprequest" ? "XHR endpoint" : "webRequest",
+        score: details.type === "xmlhttprequest" ? -20 : 0,
+      });
+      const bounded = next.slice(0, MAX_MEDIA_CANDIDATES_PER_TAB);
       recentMediaByTab.set(details.tabId, bounded);
       if (chrome.storage && chrome.storage.session) {
         chrome.storage.session.set({ [`media_tab_${details.tabId}`]: bounded }).catch(() => {});
       }
     }
   }, { urls: ["<all_urls>"] });
+
+  // Capture the browser's actual non-secret request context. Some CDNs reject a request made
+  // with a generic desktop User-Agent or without the player frame's Referer/Origin.
+  if (chrome.webRequest.onBeforeSendHeaders) {
+    chrome.webRequest.onBeforeSendHeaders.addListener((details) => {
+      if (details.type === "media" || details.type === "xmlhttprequest" || details.type === "fetch") {
+        rememberRequestContext(details);
+      }
+    }, { urls: ["<all_urls>"] }, ["requestHeaders", "extraHeaders"]);
+  }
 
   // Capture response metadata as well as URL patterns. This finds extensionless media
   // endpoints when the server declares a video/audio MIME type. No cookies or auth headers
@@ -126,10 +192,14 @@ if (chrome.webRequest && chrome.webRequest.onBeforeRequest) {
       const lengthText = getHeader("content-length");
       const length = /^\d+$/.test(lengthText) ? Number(lengthText) : 0;
       const disposition = getHeader("content-disposition").slice(0, 300);
+      const dispositionMedia = /filename\*?=[^;]*\.(?:mp4|m4v|mkv|webm|mov|avi|mp3|m4a|aac|ogg|flac)(?:["']?)(?:;|$)/i.test(disposition);
       const playlist = /(?:mpegurl|vnd\.apple\.mpegurl)/i.test(mime) || /dash\+xml/i.test(mime);
-      const media = /^(?:video|audio)\//i.test(mime) || isDirectVideoUrl(details.url);
+      const media = /^(?:video|audio)\//i.test(mime) || isDirectVideoUrl(details.url) || dispositionMedia;
       if (!playlist && !media) return;
       if (isSubtitlePlaylistUrl(details.url)) return;
+      const allPrevious = (recentMediaByTab.get(details.tabId) || [])
+        .filter((entry) => Date.now() - entry.seenAt < MEDIA_TTL_MS);
+      const requestContext = allPrevious.find((entry) => entry.url === details.url && entry.frameId === details.frameId) || {};
       const item = {
         url: details.url,
         kind: playlist ? (/dash\+xml/i.test(mime) ? "dash" : "hls") : "media",
@@ -138,12 +208,13 @@ if (chrome.webRequest && chrome.webRequest.onBeforeRequest) {
         disposition,
         statusCode: details.statusCode || 0,
         frameId: details.frameId,
-        referer: /^https:\/\//i.test(details.documentUrl || details.initiator || "") ? (details.documentUrl || details.initiator) : "",
+        referer: requestContext.referer || (/^https:\/\//i.test(details.documentUrl || details.initiator || "") ? (details.documentUrl || details.initiator) : ""),
+        origin: requestContext.origin || "",
+        userAgent: requestContext.userAgent || "",
         seenAt: Date.now(),
         source: "response headers",
       };
-      const previous = (recentMediaByTab.get(details.tabId) || [])
-        .filter((entry) => Date.now() - entry.seenAt < MEDIA_TTL_MS && entry.url !== item.url);
+      const previous = allPrevious.filter((entry) => entry.url !== item.url);
       const bounded = [item, ...previous].slice(0, MAX_MEDIA_CANDIDATES_PER_TAB);
       recentMediaByTab.set(details.tabId, bounded);
       if (chrome.storage && chrome.storage.session) {
@@ -413,6 +484,7 @@ function scoreMediaCandidate(item) {
   if (item.kind === "hls" || item.kind === "dash") score += 100;
   if (item.kind === "media" || item.kind === "video" || item.kind === "audio") score += 70;
   if (item.mime && /^(?:video|audio)\//i.test(item.mime)) score += 45;
+  if (item.source === "XHR endpoint") score -= 25;
   if (item.length > 1024 * 1024) score += 20;
   else if (item.length > 0) score += 5;
   // Segment URLs are never useful as a standalone download choice.
@@ -447,6 +519,8 @@ async function getMediaCandidates(tabId, frameId, discovery, preferredUrls = [])
       score: Number(item.score) || 0,
       seenAt: Number(item.seenAt) || now,
       referer: item.referer || "",
+      origin: item.origin || "",
+      userAgent: item.userAgent || "",
       preferred: preferredUrls.includes(item.url),
     };
     if (!existing) byUrl.set(item.url, next);
@@ -460,6 +534,8 @@ async function getMediaCandidates(tabId, frameId, discovery, preferredUrls = [])
       existing.seenAt = Math.max(existing.seenAt, next.seenAt);
       existing.preferred = existing.preferred || next.preferred;
       if (next.referer) existing.referer = next.referer;
+      if (next.origin) existing.origin = next.origin;
+      if (next.userAgent) existing.userAgent = next.userAgent;
       if (next.source === "video.currentSrc" || next.source === "response headers") existing.source = next.source;
     }
   };
@@ -473,6 +549,16 @@ async function getMediaCandidates(tabId, frameId, discovery, preferredUrls = [])
     .map((item) => ({ ...item, rank: scoreMediaCandidate(item) }))
     .sort((a, b) => b.rank - a.rank || b.seenAt - a.seenAt)
     .slice(0, 20);
+}
+
+function normalizeMediaKind(candidate) {
+  if (!candidate || typeof candidate !== "object") return "media";
+  const kind = String(candidate.kind || "").toLowerCase();
+  if (["hls", "dash", "media", "video", "audio", "segment"].includes(kind)) return kind;
+  const value = String(candidate.url || "");
+  if (/\.mpd(?:$|[?#])|\/mpd(?:\/|$|[?#])/i.test(value)) return "dash";
+  if (/\.m3u8(?:$|[?#])|\/m3u8(?:\/|$|[?#])/i.test(value)) return "hls";
+  return "media";
 }
 
 function selectBestMediaCandidate(candidates, preferredUrl = "") {
@@ -493,8 +579,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || !["YTDL_DOWNLOAD_VIDEO", "YTDL_GET_MEDIA_CANDIDATES"].includes(message.type)) return false;
   (async () => {
     try {
-      const tabId = sender && sender.tab && sender.tab.id;
-      const frameId = Number.isInteger(sender && sender.frameId) ? sender.frameId : 0;
+      // Popup-originated requests do not have sender.tab. Accept the active tab ID
+      // explicitly from the popup while retaining the content-script path.
+      const tabId = sender && sender.tab && sender.tab.id != null ? sender.tab.id : message.tabId;
+      const frameId = Number.isInteger(sender && sender.frameId) ? sender.frameId :
+        (Number.isInteger(message.frameId) ? message.frameId : 0);
       if (!Number.isInteger(tabId)) throw new Error("Could not identify the browser tab.");
 
       // YouTube players do not expose a downloadable media URL (the <video> uses a blob: URL), so
@@ -547,7 +636,15 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const sources = [message.currentSrc, ...(Array.isArray(message.sources) ? message.sources : [])]
         .filter((value) => isHttpUrl(value));
       let candidate = isHttpUrl(message.selectedUrl)
-        ? { url: message.selectedUrl, kind: message.selectedKind || "media", source: "user selection", score: 999 }
+        ? {
+            url: message.selectedUrl,
+            kind: message.selectedKind || "media",
+            source: "user selection",
+            score: 999,
+            referer: message.referer || "",
+            origin: message.origin || "",
+            userAgent: message.userAgent || "",
+          }
         : null;
       if (!candidate) {
         for (const source of sources) {
@@ -561,15 +658,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         candidate = { url: observedMedia.url, kind: "media", source: "webRequest" };
       }
       if ((!candidate || !isHttpUrl(candidate.url)) && observedPlaylist) {
-        candidate = { url: observedPlaylist.url, kind: "manifest", source: "webRequest" };
+        candidate = { url: observedPlaylist.url, kind: /\.mpd(?:$|[?#])|\/mpd(?:\/|$|[?#])/i.test(observedPlaylist.url) ? "dash" : "hls", source: "webRequest", referer: observedPlaylist.referer || "" };
       }
       if (!candidate && discovery) candidate = chooseMediaCandidate(discovery, "");
       const targetUrl = candidate && candidate.url;
       if (!isHttpUrl(targetUrl)) throw new Error("No supported video source was found. Try starting playback first.");
       const pageUrl = (discovery && discovery.pageUrl) || message.pageUrl || sender.url || "";
-      let origin = "";
-      let referer = "";
-      try { const page = new URL(pageUrl); if (page.protocol === "https:") { origin = page.origin; referer = page.href; } } catch {}
+      let origin = candidate.origin || "";
+      let referer = candidate.referer || "";
+      try {
+        const page = new URL(pageUrl);
+        if (page.protocol === "https:") {
+          if (!origin) origin = page.origin;
+          if (!referer) referer = page.href;
+        }
+      } catch {}
+      const user_agent = candidate.userAgent || "";
       const title = pickTitle({
         ogTitle: (discovery && discovery.ogTitle) || message.ogTitle,
         tabTitle: sender && sender.tab && sender.tab.title,
@@ -578,7 +682,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       });
       // Sites with a dedicated yt-dlp extractor (YouTube, Vimeo, ...) already get correct names.
       const sendTitle = title && !isSupportedUrl(targetUrl);
-      await sendToApp(targetUrl, { format, media_url: true, media_kind: candidate.kind || "media", referer, origin, ...(sendTitle ? { title } : {}) });
+      await sendToApp(targetUrl, { format, quality: message.quality, folder: message.folder, media_url: true, media_kind: normalizeMediaKind(candidate), referer, origin, ...(user_agent ? { user_agent } : {}), ...(sendTitle ? { title } : {}) });
       await flashBadge("OK", "#1e8e3e");
       sendResponse({ ok: true });
     } catch (error) {
@@ -635,12 +739,13 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
       // Pass the page's Referer and Origin: some HLS proxy endpoints validate both headers.
       // The desktop bridge validates these fields and only accepts requests from this extension ID.
-      let referer = fallbackPage;
-      let origin = "";
+      let referer = (candidate && candidate.referer) || fallbackPage;
+      let origin = (candidate && candidate.origin) || "";
       try {
         const page = new URL(fallbackPage);
-        if (page.protocol === "https:") origin = page.origin;
+        if (page.protocol === "https:" && !origin) origin = page.origin;
       } catch {}
+      const user_agent = (candidate && candidate.userAgent) || "";
       const title = pickTitle({
         ogTitle: discovery && discovery.ogTitle,
         tabTitle: tab && tab.title,
@@ -648,7 +753,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         playerTitle: discovery && discovery.playerTitle,
       });
       const sendTitle = title && !isSupportedUrl(targetUrl);
-      await sendToApp(targetUrl, { format, media_url: true, media_kind: candidate.kind || "media", referer, origin, ...(sendTitle ? { title } : {}) });
+      await sendToApp(targetUrl, { format, media_url: true, media_kind: normalizeMediaKind(candidate), referer, origin, ...(user_agent ? { user_agent } : {}), ...(sendTitle ? { title } : {}) });
       await flashBadge("OK", "#1e8e3e");
       return;
     }

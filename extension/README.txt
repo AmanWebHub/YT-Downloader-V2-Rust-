@@ -27,7 +27,7 @@ To add a site to the popup/page-link workflow, put its domain in SUPPORTED_SITES
 by yt-dlp. Video context-menu actions can send direct HTTPS media/manifest URLs from other
 domains without adding those CDN domains to either list.
 
-Version 1.6.0
+Version 2.3.0
 - Prioritizes HLS/DASH manifests discovered in the clicked frame over the currently buffered segment.
 - Recognizes proxied HLS endpoints such as /proxy/m3u8?d=... even when the URL has no .m3u8 suffix.
 - Recognizes disguised segment paths such as /proxy/segment/v.jpg as segments, not complete videos.
@@ -40,7 +40,7 @@ Limitations
 - DRM-protected streams are not supported.
 
 
-Version 1.6.0 – network-observed playlist discovery
+Version 2.3.0 – network-observed playlist discovery
 - Captures HLS (.m3u8, including /proxy/m3u8?d=...) and DASH (.mpd) request URLs per tab.
 - Prefers a recently observed playlist over the page URL or an individual TS segment.
 - Keeps candidates in session storage for up to 10 minutes; they are cleared when the browser session ends.
@@ -51,7 +51,7 @@ Version 1.6.0 – network-observed playlist discovery
 
 Version 1.7.0 – video manifest selection fix
 - Excludes subtitle playlists, including paths such as /subs/en.m3u8, /subtitles/, and /captions/, from captured video candidates.
-- Reclassifies saved session entries so a subtitle playlist captured by v1.6.0 cannot be selected after upgrading.
+- Reclassifies saved session entries so a subtitle playlist captured by v2.3.0 cannot be selected after upgrading.
 - Prioritizes AniSrc-style /proxy/m3u8?d=... video manifests over generic HLS playlists.
 - Prefers likely master/index/playlist manifests, then uses request recency as a tie-breaker.
 - Keeps the desktop bridge API at v6; no Rust rebuild is required.
@@ -63,3 +63,11 @@ V2.1.1: Popup and right-click source selection are aligned; detected HLS/DASH/me
 
 
 V2.2.0: popup and context menu share intelligent media candidate ranking. Player sources are prioritised, response metadata is merged, and standalone HLS/DASH fragments are filtered from the picker.
+
+V2.3.0 Phase 2 attempt
+- Captures request-specific Referer, Origin and User-Agent for media/XHR endpoints and forwards only those non-secret headers to the desktop app.
+- Captures likely extensionless XHR media endpoints for bounded content inspection by the native engine.
+- Accepts generic MIME responses when Content-Disposition identifies a media filename.
+- The in-player picker includes Best / 1080p / 720p quality ceilings.
+- Does not capture or forward cookies, Authorization, or proxy credentials.
+- The existing extension key and bridge API v6 are retained. Rebuild the desktop app from this source to enable User-Agent forwarding.

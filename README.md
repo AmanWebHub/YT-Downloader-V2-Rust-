@@ -1,10 +1,10 @@
 # YTDownloader V2 Rust
 
-## Browser extension 1.6.0
+## Browser extension 2.3.0
 
-The extension adds a **YTDownloader** submenu when you right-click an HTML5 video. Version 1.6.0 observes HLS/DASH manifest requests, including proxied routes such as `/proxy/m3u8?d=...`, and prioritizes them over individual buffered segments. It forwards the page Referer and HTTPS Origin to yt-dlp through desktop bridge API v6.
+The extension adds an in-player media picker and a **YTDownloader** video context-menu action. Version 2.3.0 observes HLS/DASH and extensionless media endpoints, forwards only non-secret Referer/Origin/User-Agent request context, and offers a quality ceiling for universal media downloads.
 
-The desktop app already supports API v6; no desktop rebuild is required for this extension-only update. The browser extension keeps the existing extension ID and localhost bridge port.
+The desktop app uses bridge API v6. Rebuild the desktop app from this Phase 2 source to enable User-Agent forwarding; the extension keeps the existing extension ID and localhost bridge port.
 
 ## Testing
 
@@ -16,7 +16,7 @@ cargo test
 cargo run
 ```
 
-Then reload the unpacked `extension` folder in Chrome/Edge and confirm version 1.6.0. Test an ordinary HTML5 video and an HLS site whose manifest request is observed by the extension.
+Then reload the unpacked `extension` folder in Chrome/Edge and confirm version 2.3.0. Test an ordinary HTML5 video and an HLS site whose manifest request is observed by the extension.
 
 ## Limitations
 
@@ -25,7 +25,7 @@ The extension can only discover URLs exposed to the page/frame. Some sites requi
 `repomix-output.xml` is the prior reference snapshot and has not been regenerated; source files in this archive are authoritative.
 
 
-## Browser extension 1.6.0 – network-observed playlist discovery
+## Browser extension 2.3.0 – network-observed playlist discovery
 
 The extension now observes HTTPS requests for HLS (`.m3u8`, including proxied routes such as
 `/proxy/m3u8?d=...`) and DASH (`.mpd`) manifests. This supplements page-level Resource Timing
@@ -87,3 +87,9 @@ V2.1.1 aligns popup and right-click source selection, forwards the detected medi
 ## V2.2.0 — Phase Two Intelligent Media Detection
 
 The extension now uses shared candidate collection and ranking for the floating picker and video context menu. It prioritises the selected player source, merges MIME/size metadata from network responses, filters standalone stream fragments, and explains where each candidate was detected. See `CHANGELOG_v2.2.0.md` and `TESTING_v2.2.0.md`.
+
+## V2.3.0 — Advanced Stream Engine (Phase 1 + Phase 2 attempt)
+
+Extension media links are identified by their real content (not only their extension). Direct files use a native Rust HTTP engine with parallel ranges and resume; HLS/DASH that yt-dlp cannot handle fall back to a built-in stream engine. Phase 2 adds browser request-context forwarding, more extensionless XHR endpoint discovery, Content-Disposition detection, and a quality ceiling in the universal picker. DRM-protected streams are refused. N_m3u8DL-RE is not yet integrated. See `CHANGELOG_V2.3.0.md`, `CHANGELOG_V2.3.0_PHASE2.md`, and `TESTING_v2.3.0.md`.
+
+Build on Windows: install Rust (MSVC), then `cargo build --release`. Put `yt-dlp.exe`, `ffmpeg.exe` and `deno.exe` in the `bin` folder as before. Environment overrides for testing: `YTDOWNLOADER_ENGINE=ytdlp`, `YTDOWNLOADER_CONNECTIONS=1..16`.

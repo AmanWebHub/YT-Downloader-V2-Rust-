@@ -25,9 +25,11 @@ fn request(playlist: bool, format: DownloadFormat) -> Request {
         output_folder: r"C:\Downloads\Video".to_owned(),
         referer: Some("https://anisrc.com/anilist/21/1180/sub?autoplay=1".to_owned()),
         origin: Some("https://anisrc.com".to_owned()),
+        user_agent: None,
         media_url: false,
         media_kind: None,
         title: None,
+        connections: super::http::DEFAULT_CONNECTIONS,
     }
 }
 

@@ -55,6 +55,7 @@ pub struct DownloadApp {
     pending_extension_folder_restore: Option<(String, bool)>,
     pending_extension_referer: Option<String>,
     pending_extension_origin: Option<String>,
+    pending_extension_user_agent: Option<String>,
     pending_extension_media_url: Option<String>,
     pending_extension_media_kind: Option<String>,
     pending_extension_title: Option<String>,
@@ -140,6 +141,7 @@ impl DownloadApp {
             pending_extension_folder_restore: None,
             pending_extension_referer: None,
             pending_extension_origin: None,
+            pending_extension_user_agent: None,
             pending_extension_media_url: None,
             pending_extension_media_kind: None,
             pending_extension_title: None,
@@ -322,11 +324,13 @@ impl DownloadApp {
             output_folder: self.output_folder.clone(),
             referer: self.pending_extension_referer.take(),
             origin: self.pending_extension_origin.take(),
+            user_agent: self.pending_extension_user_agent.take(),
             media_url: is_extension_media_url,
             media_kind: self.pending_extension_media_kind.take(),
             // Only consulted for extension media URLs; always consumed so it cannot leak
             // into a later manual download.
             title: self.pending_extension_title.take(),
+            connections: crate::downloader::configured_connections(),
         };
 
         self.downloading = true;
@@ -417,6 +421,7 @@ impl DownloadApp {
             self.url = incoming.url;
             self.pending_extension_referer = incoming.referer;
             self.pending_extension_origin = incoming.origin;
+            self.pending_extension_user_agent = incoming.user_agent;
             self.pending_extension_title = incoming.title;
             // Format and quality chosen in the extension popup stay as the app's current choices.
             if let Some(format) = incoming.format {

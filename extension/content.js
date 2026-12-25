@@ -219,7 +219,7 @@
     return details.join(" · ");
   }
 
-  async function submitDownload(video, group, format, selected) {
+  async function submitDownload(video, group, format, selected, quality = null) {
     const main = group.querySelector(".ytdl-main");
     const titles = collectTitles(video);
     const payload = {
@@ -228,6 +228,7 @@
       sources: Array.from(video.querySelectorAll("source")).map((s) => s.src).filter(Boolean),
       pageUrl: location.href,
       format,
+      ...(quality ? { quality } : {}),
       selectedUrl: selected && selected.url,
       selectedKind: selected && selected.kind,
       videoTitle: titles.ogTitle || titles.docTitle || titles.playerTitle,
@@ -274,6 +275,18 @@
     const subtitle = document.createElement("div");
     subtitle.className = "ytdl-picker-sub";
     subtitle.textContent = `${result.candidates.length} source${result.candidates.length === 1 ? "" : "s"} detected · ${format === "audio" ? "Audio extraction" : "Video download"}`;
+    const qualityRow = document.createElement("label");
+    qualityRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 12px;color:#ddd;font:12px Arial,sans-serif;";
+    qualityRow.textContent = "Maximum video quality";
+    const qualitySelect = document.createElement("select");
+    qualitySelect.style.cssText = "min-width:150px;padding:7px 9px;border:1px solid #555;border-radius:6px;background:#303136;color:#fff;font:12px Arial,sans-serif;";
+    for (const [value, label] of [["best", "Best available"], ["1080", "Up to 1080p"], ["720", "Up to 720p"]]) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = label;
+      qualitySelect.append(option);
+    }
+    qualityRow.append(qualitySelect);
     const list = document.createElement("div");
     list.className = "ytdl-candidates";
     const candidates = result.candidates;
@@ -321,10 +334,10 @@
       const selected = candidates[selectedIndex];
       if (!selected) return;
       backdrop.remove();
-      void submitDownload(video, group, format, selected);
+      void submitDownload(video, group, format, selected, qualitySelect.value);
     });
     actions.append(cancel, downloadButton);
-    panel.append(head, subtitle, list, actions);
+    panel.append(head, subtitle, qualityRow, list, actions);
     backdrop.append(panel);
     backdrop.addEventListener("click", (event) => { if (event.target === backdrop) backdrop.remove(); });
     shadow.append(backdrop);
