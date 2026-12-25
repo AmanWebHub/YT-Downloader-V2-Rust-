@@ -60,3 +60,6 @@ Version 1.7.0 – video manifest selection fix
 V2.1.0: On unknown websites, the floating player Download button opens a media source picker. It uses page media discovery plus response MIME metadata to identify extensionless video/audio endpoints. Select the source before sending it to the desktop app. Supported yt-dlp sites retain their previous page-URL workflow.
 
 V2.1.1: Popup and right-click source selection are aligned; detected HLS/DASH/media kind is forwarded to the desktop app.
+
+
+V2.2.0: popup and context menu share intelligent media candidate ranking. Player sources are prioritised, response metadata is merged, and standalone HLS/DASH fragments are filtered from the picker.

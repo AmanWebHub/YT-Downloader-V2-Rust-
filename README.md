@@ -82,3 +82,8 @@ See `CHANGELOG_v2.1.0.md` and `TESTING_v2.1.0.md` for details and test steps.
 ## V2.1.1 — Universal Media Picker consistency
 
 V2.1.1 aligns popup and right-click source selection, forwards the detected media type to the Rust downloader, and recognizes opaque HLS proxy endpoints from browser response metadata. See `CHANGELOG_v2.1.1.md` and `TESTING_v2.1.1.md`.
+
+
+## V2.2.0 — Phase Two Intelligent Media Detection
+
+The extension now uses shared candidate collection and ranking for the floating picker and video context menu. It prioritises the selected player source, merges MIME/size metadata from network responses, filters standalone stream fragments, and explains where each candidate was detected. See `CHANGELOG_v2.2.0.md` and `TESTING_v2.2.0.md`.

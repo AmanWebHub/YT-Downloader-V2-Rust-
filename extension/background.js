@@ -396,9 +396,34 @@ async function getRecentDirectMedia(tabId, frameId) {
   return pool[0] || null;
 }
 
+function isSegmentCandidate(item) {
+  const value = item && item.url || "";
+  return item && item.kind === "segment" || /\/proxy\/segment\//i.test(value) ||
+    /\.(?:ts|m4s|cmfv|cmfa)(?:$|[?#])/i.test(value);
+}
+
+function scoreMediaCandidate(item) {
+  let score = Number(item.score) || 0;
+  // A source exposed by the actual <video> element is more reliable than an
+  // unrelated request elsewhere on the page. Preserve the exact currentSrc choice.
+  if (item.preferred) score += 1000;
+  if (item.source === "video.currentSrc" || item.source === "selected-video") score += 350;
+  if (item.source === "video.src") score += 250;
+  if (item.source === "source.src") score += 180;
+  if (item.kind === "hls" || item.kind === "dash") score += 100;
+  if (item.kind === "media" || item.kind === "video" || item.kind === "audio") score += 70;
+  if (item.mime && /^(?:video|audio)\//i.test(item.mime)) score += 45;
+  if (item.length > 1024 * 1024) score += 20;
+  else if (item.length > 0) score += 5;
+  // Segment URLs are never useful as a standalone download choice.
+  if (isSegmentCandidate(item)) score -= 1000;
+  const ageSeconds = Math.max(0, (Date.now() - (Number(item.seenAt) || Date.now())) / 1000);
+  score -= Math.min(90, ageSeconds * 0.75);
+  return score;
+}
+
 async function getMediaCandidates(tabId, frameId, discovery, preferredUrls = []) {
   const now = Date.now();
-  const observed = await getRecentDirectMedia(tabId, frameId);
   let stored = recentMediaByTab.get(tabId) || [];
   if (!stored.length && chrome.storage && chrome.storage.session) {
     try {
@@ -406,16 +431,16 @@ async function getMediaCandidates(tabId, frameId, discovery, preferredUrls = [])
       stored = result[`media_tab_${tabId}`] || [];
     } catch {}
   }
-  const frameItems = stored.filter((item) => item && item.frameId === frameId && now - item.seenAt < MEDIA_TTL_MS);
-  const pool = frameItems.length ? frameItems : stored.filter((item) => item && now - item.seenAt < MEDIA_TTL_MS);
-  const combined = [];
-  const seen = new Set();
+  const fresh = stored.filter((item) => item && isHttpUrl(item.url) && now - item.seenAt < MEDIA_TTL_MS);
+  const frameItems = fresh.filter((item) => item.frameId === frameId);
+  const pool = frameItems.length ? frameItems : fresh;
+  const byUrl = new Map();
   const add = (item) => {
-    if (!item || !isHttpUrl(item.url) || seen.has(item.url) || isSubtitlePlaylistUrl(item.url)) return;
-    seen.add(item.url);
-    combined.push({
+    if (!item || !isHttpUrl(item.url) || isSubtitlePlaylistUrl(item.url)) return;
+    const existing = byUrl.get(item.url);
+    const next = {
       url: item.url,
-      kind: item.kind || "media",
+      kind: item.kind || (String(item.mime || "").startsWith("audio/") ? "audio" : "media"),
       mime: item.mime || "",
       length: Number(item.length) || 0,
       source: item.source || "browser discovery",
@@ -423,17 +448,45 @@ async function getMediaCandidates(tabId, frameId, discovery, preferredUrls = [])
       seenAt: Number(item.seenAt) || now,
       referer: item.referer || "",
       preferred: preferredUrls.includes(item.url),
-    });
+    };
+    if (!existing) byUrl.set(item.url, next);
+    else {
+      // Merge network metadata into the page-discovered candidate instead of losing
+      // Content-Type/Content-Length merely because Resource Timing found the URL first.
+      if (!existing.mime && next.mime) existing.mime = next.mime;
+      if (!existing.length && next.length) existing.length = next.length;
+      if (next.kind === "hls" || next.kind === "dash") existing.kind = next.kind;
+      existing.score = Math.max(existing.score, next.score);
+      existing.seenAt = Math.max(existing.seenAt, next.seenAt);
+      existing.preferred = existing.preferred || next.preferred;
+      if (next.referer) existing.referer = next.referer;
+      if (next.source === "video.currentSrc" || next.source === "response headers") existing.source = next.source;
+    }
   };
   for (const item of (discovery && discovery.candidates) || []) add(item);
   for (const item of pool) add(item);
   const playlist = await getRecentPlaylist(tabId, frameId);
   if (playlist) add({ ...playlist, kind: /\.mpd(?:$|[?#])|\/mpd(?:\/|$|[?#])/i.test(playlist.url) ? "dash" : "hls", source: "network manifest" });
-  if (observed) add(observed);
-  return combined.sort((a, b) => {
-    const rank = (item) => (item.kind === "hls" || item.kind === "dash" ? 30 : item.kind === "media" ? 20 : 0);
-    return rank(b) - rank(a) || b.score - a.score || b.seenAt - a.seenAt;
-  }).slice(0, 20);
+
+  return [...byUrl.values()]
+    .filter((item) => !isSegmentCandidate(item))
+    .map((item) => ({ ...item, rank: scoreMediaCandidate(item) }))
+    .sort((a, b) => b.rank - a.rank || b.seenAt - a.seenAt)
+    .slice(0, 20);
+}
+
+function selectBestMediaCandidate(candidates, preferredUrl = "") {
+  if (!Array.isArray(candidates) || !candidates.length) return null;
+  if (isHttpUrl(preferredUrl)) {
+    const exact = candidates.find((item) => item.url === preferredUrl);
+    if (exact) return exact;
+    // The browser's clicked source can be absent from the network log; retain it
+    // as a direct-media fallback rather than silently choosing another player's stream.
+    if (!/\/proxy\/segment\//i.test(preferredUrl) && !/\.(?:ts|m4s|cmfv|cmfa)(?:$|[?#])/i.test(preferredUrl)) {
+      return { url: preferredUrl, kind: "media", source: "selected-video", score: 999, rank: 999 };
+    }
+  }
+  return candidates[0] || null;
 }
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -558,20 +611,17 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
       const discovery = tab && Number.isInteger(tab.id)
         ? await discoverMediaInFrame(tab.id, frameId)
         : null;
+      const preferredUrls = isHttpUrl(info.srcUrl) ? [info.srcUrl] : [];
+      const candidates = tab && Number.isInteger(tab.id)
+        ? await getMediaCandidates(tab.id, frameId, discovery, preferredUrls)
+        : (discovery && discovery.candidates) || [];
+      const candidate = selectBestMediaCandidate(candidates, info.srcUrl || "");
       const observedPlaylist = tab && Number.isInteger(tab.id)
         ? await getRecentPlaylist(tab.id, frameId)
         : null;
       const observedMedia = tab && Number.isInteger(tab.id)
         ? await getRecentDirectMedia(tab.id, frameId)
         : null;
-      // Prefer a manifest when the player uses HLS/DASH. Otherwise use the selected video
-      // element / frame discovery, then the newest network-observed direct media request.
-      const discoveredCandidate = chooseMediaCandidate(discovery, info.srcUrl || "");
-      const candidate = observedPlaylist
-        ? { url: observedPlaylist.url, kind: /\.mpd(?:$|[?#])/i.test(observedPlaylist.url) || /\/mpd(?:\/|$|[?#])/i.test(observedPlaylist.url) ? "dash" : "hls", source: "webRequest", score: observedPlaylist.priority || 200 }
-        : (discoveredCandidate || (observedMedia
-          ? { url: observedMedia.url, kind: "media", source: "webRequest", score: 100 }
-          : null));
       // A webpage URL is not a media URL. Never pass it to yt-dlp's generic extractor as if
       // it were a direct stream; this was the source of misleading Unsupported URL failures.
       const fallbackPage = (observedPlaylist && observedPlaylist.referer) ||

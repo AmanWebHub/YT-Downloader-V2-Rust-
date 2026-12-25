@@ -213,7 +213,8 @@
   function candidateDescription(candidate) {
     const kind = candidate.kind === "hls" ? "HLS stream" : candidate.kind === "dash" ? "DASH stream" :
       candidate.kind === "audio" || String(candidate.mime || "").startsWith("audio/") ? "Audio" : "Video / media";
-    const details = [kind, candidate.mime || "MIME unknown", formatBytes(candidate.length)];
+    const details = [kind, candidate.preferred ? "Player source" : (candidate.source || "Browser detected"),
+      candidate.mime || "MIME unknown", formatBytes(candidate.length)];
     try { details.push(new URL(candidate.url).hostname); } catch {}
     return details.join(" · ");
   }
