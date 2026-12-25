@@ -11,6 +11,7 @@ use super::segment::{download_track, SegmentProgress};
 use super::sniff::MediaKind;
 use super::tools::{bundled_bin_dir, bundled_tool, new_command};
 use super::{DownloadFormat, Message, Quality};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -189,7 +190,9 @@ pub fn run(job: &StreamJob, report: &dyn Fn(Message)) -> Result<PathBuf, StreamE
                 });
             },
         )?;
-        let _ = std::fs::remove_dir_all(&sub_workspace);
+        // Keep downloaded segment files until FFmpeg has successfully muxed the tracks.
+        // If muxing fails, the .temp workspace then contains the original fragments for
+        // diagnosis and a retry does not have to fetch every segment again.
         track_files.push(out);
         index += 1;
     }
@@ -213,6 +216,9 @@ pub fn run(job: &StreamJob, report: &dyn Fn(Message)) -> Result<PathBuf, StreamE
     // The joined tracks are intermediate files; the finished file is in place.
     for file in &track_files {
         let _ = std::fs::remove_file(file);
+    }
+    for label in ["video", "audio"] {
+        let _ = std::fs::remove_dir_all(job.workspace.join(label));
     }
     Ok(final_path)
 }
@@ -244,6 +250,18 @@ pub fn choose_container(codecs: &str) -> &'static str {
     } else {
         "mp4"
     }
+}
+
+fn describe_track(path: &Path) -> String {
+    let name = path.file_name().and_then(|value| value.to_str()).unwrap_or("track");
+    let size = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+    let mut prefix = vec![0u8; 1024];
+    let read = std::fs::File::open(path)
+        .and_then(|mut file| file.read(&mut prefix))
+        .unwrap_or(0);
+    prefix.truncate(read);
+    let kind = super::sniff::classify(&prefix, None);
+    format!("{name}: {size} bytes, detected {}", kind.label())
 }
 
 fn mux(
@@ -298,10 +316,15 @@ fn mux(
                 .collect();
             let tail = lines[lines.len().saturating_sub(3)..].join(" | ");
             let _ = std::fs::remove_file(&temp_out);
+            let input_details = tracks
+                .iter()
+                .map(|path| describe_track(path))
+                .collect::<Vec<_>>()
+                .join("; ");
             return Err(StreamError::Ffmpeg(if tail.is_empty() {
-                "unknown error".to_owned()
+                format!("unknown error; input details: {input_details}")
             } else {
-                tail
+                format!("{tail}; input details: {input_details}")
             }));
         }
         let size = std::fs::metadata(&temp_out)

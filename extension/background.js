@@ -494,7 +494,7 @@ function scoreMediaCandidate(item) {
   return score;
 }
 
-async function getMediaCandidates(tabId, frameId, discovery, preferredUrls = []) {
+async function getMediaCandidates(tabId, frameId, discovery, preferredUrls = [], format = "video") {
   const now = Date.now();
   let stored = recentMediaByTab.get(tabId) || [];
   if (!stored.length && chrome.storage && chrome.storage.session) {
@@ -505,7 +505,10 @@ async function getMediaCandidates(tabId, frameId, discovery, preferredUrls = [])
   }
   const fresh = stored.filter((item) => item && isHttpUrl(item.url) && now - item.seenAt < MEDIA_TTL_MS);
   const frameItems = fresh.filter((item) => item.frameId === frameId);
-  const pool = frameItems.length ? frameItems : fresh;
+  // The browser-action popup always starts in the top frame (0), even when the actual
+  // player is embedded in another frame. For that request, merge recent candidates from
+  // every frame instead of allowing unrelated top-frame requests to hide the player stream.
+  const pool = frameId === 0 ? fresh : (frameItems.length ? frameItems : fresh);
   const byUrl = new Map();
   const add = (item) => {
     if (!item || !isHttpUrl(item.url) || isSubtitlePlaylistUrl(item.url)) return;
@@ -544,11 +547,18 @@ async function getMediaCandidates(tabId, frameId, discovery, preferredUrls = [])
   const playlist = await getRecentPlaylist(tabId, frameId);
   if (playlist) add({ ...playlist, kind: /\.mpd(?:$|[?#])|\/mpd(?:\/|$|[?#])/i.test(playlist.url) ? "dash" : "hls", source: "network manifest" });
 
-  return [...byUrl.values()]
+  const ranked = [...byUrl.values()]
     .filter((item) => !isSegmentCandidate(item))
+    // Ignore tiny direct-media responses (tracking beacons, player thumbnails, partial
+    // probes and error payloads). Small HLS/DASH manifests remain valid and are retained.
+    .filter((item) => item.kind === "hls" || item.kind === "dash" || !item.length || item.length >= 64 * 1024)
+    // Audio-only side requests are not useful choices in the MP4/video picker. Keep them
+    // available when the user explicitly chose MP3 extraction. The HLS/DASH manifest itself
+    // remains available in either mode, so associated audio renditions are handled by the engine.
+    .filter((item) => format !== "video" || !(item.mime && /^audio\//i.test(item.mime)))
     .map((item) => ({ ...item, rank: scoreMediaCandidate(item) }))
-    .sort((a, b) => b.rank - a.rank || b.seenAt - a.seenAt)
-    .slice(0, 20);
+    .sort((a, b) => b.rank - a.rank || b.seenAt - a.seenAt);
+  return ranked.slice(0, 12);
 }
 
 function normalizeMediaKind(candidate) {
@@ -605,8 +615,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const discovery = await discoverMediaInFrame(tabId, frameId);
         const preferredUrls = [message.currentSrc, ...(Array.isArray(message.sources) ? message.sources : [])]
           .filter(isHttpUrl);
-        const candidates = await getMediaCandidates(tabId, frameId, discovery, preferredUrls);
-        sendResponse({ ok: true, supported: false, candidates, title: pickTitle({
+        const candidates = await getMediaCandidates(tabId, frameId, discovery, preferredUrls, format);
+        const recommended = selectBestMediaCandidate(candidates, message.currentSrc || preferredUrls[0] || "");
+        sendResponse({ ok: true, supported: false, candidates, recommended, title: pickTitle({
           ogTitle: (discovery && discovery.ogTitle) || message.ogTitle,
           tabTitle: sender && sender.tab && sender.tab.title,
           docTitle: (discovery && discovery.docTitle) || message.docTitle || message.videoTitle,
@@ -717,7 +728,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
         : null;
       const preferredUrls = isHttpUrl(info.srcUrl) ? [info.srcUrl] : [];
       const candidates = tab && Number.isInteger(tab.id)
-        ? await getMediaCandidates(tab.id, frameId, discovery, preferredUrls)
+        ? await getMediaCandidates(tab.id, frameId, discovery, preferredUrls, format)
         : (discovery && discovery.candidates) || [];
       const candidate = selectBestMediaCandidate(candidates, info.srcUrl || "");
       const observedPlaylist = tab && Number.isInteger(tab.id)

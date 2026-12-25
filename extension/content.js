@@ -274,7 +274,7 @@
     head.append(heading, close);
     const subtitle = document.createElement("div");
     subtitle.className = "ytdl-picker-sub";
-    subtitle.textContent = `${result.candidates.length} source${result.candidates.length === 1 ? "" : "s"} detected · ${format === "audio" ? "Audio extraction" : "Video download"}`;
+    subtitle.textContent = `${result.candidates.length} useful source${result.candidates.length === 1 ? "" : "s"} detected · ${format === "audio" ? "Audio extraction" : "Video download"}`;
     const qualityRow = document.createElement("label");
     qualityRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 12px;color:#ddd;font:12px Arial,sans-serif;";
     qualityRow.textContent = "Maximum video quality";
@@ -302,7 +302,7 @@
       row.className = "ytdl-candidate";
       const name = document.createElement("span");
       name.className = "ytdl-candidate-name";
-      name.textContent = `${index === 0 ? "Recommended · " : ""}${candidate.kind === "hls" ? "HLS" : candidate.kind === "dash" ? "MPEG-DASH" : "Media file"}`;
+      name.textContent = `${index === 0 ? "Recommended · " : ""}${candidate.kind === "hls" ? "HLS stream" : candidate.kind === "dash" ? "MPEG-DASH stream" : "Direct media"}`;
       const meta = document.createElement("span");
       meta.className = "ytdl-candidate-meta";
       meta.textContent = candidateDescription(candidate);

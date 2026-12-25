@@ -6,6 +6,7 @@
 
 use super::http::{fetch_bytes, redact_url, HttpError, NetOptions};
 use super::manifest::{KeyInfo, SegmentPlan, SegmentRef, StreamError};
+use super::sniff::{classify, MediaKind};
 use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, KeyIvInit};
 use std::collections::HashMap;
 use std::io::Write;
@@ -134,8 +135,8 @@ pub fn download_track(
     let _ = file.sync_all();
     drop(file);
     std::fs::rename(&building, out)?;
-    // Segment files are only deleted after the joined track is safely in place.
-    let _ = std::fs::remove_dir_all(&segment_dir);
+    // Keep the segment directory until the caller confirms FFmpeg muxing succeeded.
+    // This preserves useful evidence and allows a failed mux to be diagnosed/retried.
     Ok(written)
 }
 
@@ -191,10 +192,12 @@ fn fetch_once(
     }
     // An expired link or a block page often arrives as HTML with a 200 status.
     let head = &data[..data.len().min(64)];
-    if head.iter().find(|byte| !byte.is_ascii_whitespace()) == Some(&b'<') {
+    let first = head.iter().find(|byte| !byte.is_ascii_whitespace()).copied();
+    let response_kind = classify(&data, None);
+    if first == Some(b'<') || matches!(response_kind, MediaKind::Html | MediaKind::Json) {
         return Err(StreamError::Network(HttpError::Invalid(format!(
-            "A segment from {} returned a web page instead of media. The stream link has probably expired or the site is blocking the request.",
-            redact_url(&segment.url)
+            "A segment from {} returned a web/error payload instead of media ({}). The stream link may have expired or the server may require additional session context.",
+            redact_url(&segment.url), response_kind.label()
         ))));
     }
     if let (Some(info), false) = (&segment.key, is_init) {

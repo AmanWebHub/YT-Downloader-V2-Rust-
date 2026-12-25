@@ -306,6 +306,7 @@ async function init() {
       sendButton.textContent = "Finding stream…";
       const discovered = await chrome.runtime.sendMessage({
         type: "YTDL_GET_MEDIA_CANDIDATES",
+        format: choice.format,
         tabId: activeTab.id,
         frameId: 0,
         pageUrl,
@@ -320,7 +321,9 @@ async function init() {
         await sendToApp(downloadUrl, options);
       } else {
         const candidates = Array.isArray(discovered.candidates) ? discovered.candidates : [];
-        const selected = candidates.find((item) => item && item.url && !/\.(?:ts|m4s|cmfv|cmfa)(?:$|[?#])/i.test(item.url) && !/\/proxy\/segment\//i.test(item.url));
+        // Use the same recommended-candidate decision as the right-click workflow. The old
+        // popup simply took the first non-segment URL, which could be a tiny player endpoint.
+        const selected = discovered.recommended || candidates[0] || null;
         if (!selected) throw new Error("No video stream was detected. Start playback, wait a few seconds, then click the extension again.");
         const result = await chrome.runtime.sendMessage({
           type: "YTDL_DOWNLOAD_VIDEO",
